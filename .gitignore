@@ -1,0 +1,33 @@
+.env
+
+# Data
+chroma_data/
+data/profile/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+env/
+
+# Next.js
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+Thumbs.db
+.DS_Store
+
+
+/uploads
+plan.md
+plan2.md
+plan3.md
+README.pdf

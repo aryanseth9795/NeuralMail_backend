@@ -1,0 +1,31 @@
+# FastAPI
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20
+
+# LangGraph + LangChain
+langgraph==0.2.60
+langchain-core==0.3.28
+langchain-google-genai==2.0.8
+
+# Google Gemini
+google-generativeai==0.8.3
+
+# Vector DB
+chromadb>=0.6.0
+
+# MongoDB
+motor==3.6.0
+pymongo>=4.9,<4.10
+
+# Email (Resend)
+resend>=2.0.0
+
+# Config
+python-dotenv==1.0.1
+pydantic-settings==2.7.1
+
+# Parsing
+PyMuPDF==1.25.1
+python-docx==1.1.2
+Pillow==11.1.0
