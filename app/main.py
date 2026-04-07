@@ -1,12 +1,13 @@
 """FastAPI application entry point."""
 
 from contextlib import asynccontextmanager
-
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.services.mongodb import close_db
 from app.routers import ingest, apply, jobs
+# Support extension if user runs app.main
+from modules.gform.routers import fill_form as gform_fill
 
 
 @asynccontextmanager
@@ -30,16 +31,19 @@ app = FastAPI(
 # CORS — allow Next.js frontend
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000", "chrome-extension://*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 # Include routers
-app.include_router(ingest.router, prefix="")
-app.include_router(apply.router, prefix="")
-app.include_router(jobs.router, prefix="")
+app.include_router(ingest.router, prefix="/api/shared")
+app.include_router(apply.router, prefix="/api/mail")
+app.include_router(jobs.router, prefix="/api/shared")
+
+# Add the form filling route
+app.include_router(gform_fill.router, prefix="/api/gform")
 
 
 @app.get("/")

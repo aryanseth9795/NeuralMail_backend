@@ -29,3 +29,10 @@ pydantic-settings==2.7.1
 PyMuPDF==1.25.1
 python-docx==1.1.2
 Pillow==11.1.0
+
+# Web Automation & Parsing
+playwright>=1.42.0
+playwright-stealth
+beautifulsoup4
+lxml
+cryptography>=42.0.0

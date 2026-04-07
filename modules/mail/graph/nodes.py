@@ -1,0 +1,88 @@
+"""NeuralMailer LangGraph node functions."""
+
+from modules.mail.services import llm as llm_service
+from shared import vectorstore
+from modules.mail.models.state import DraftState
+
+
+async def extract_job_info(state: DraftState) -> dict:
+    """Node 1: Extract structured job info from screenshot or text using Gemini."""
+    try:
+        job_info = await llm_service.extract_job_unified(
+            state.get("job_text"), state.get("images_b64", [])
+        )
+        return {"job_info": job_info, "error": None}
+    except Exception as e:
+        return {"job_info": None, "error": f"Extraction failed: {str(e)}", "draft_status": "error"}
+
+
+async def check_duplicate(state: DraftState) -> dict:
+    """Node 2: Check ChromaDB for duplicate applications."""
+    if state.get("error"):
+        return {"is_duplicate": False}
+
+    try:
+        job_info = state["job_info"]
+        job_text = (
+            f"{job_info.get('company_name', '')} "
+            f"{job_info.get('role', '')} "
+            f"{job_info.get('description', '')}"
+        )
+        # Assuming vectorstore is sync
+        import asyncio
+        duplicate = await asyncio.to_thread(vectorstore.check_duplicate, job_text)
+
+        if duplicate:
+            llm_eval = await llm_service.evaluate_duplicate(
+                new_job=job_info,
+                existing_job={
+                    "matched_text": duplicate["matched_job"],
+                    "applied_on": duplicate["applied_on"],
+                    "metadata": duplicate.get("metadata", {}),
+                },
+            )
+            return {
+                "is_duplicate": llm_eval["is_duplicate"],
+                "duplicate_details": {
+                    "matched_job": duplicate["matched_job"],
+                    "applied_on": duplicate["applied_on"],
+                    "similarity_score": llm_eval["similarity_score"],
+                    "reason": llm_eval.get("reason", "No reason provided"),
+                },
+            }
+        return {"is_duplicate": False, "duplicate_details": None}
+    except Exception as e:
+        print(f"Warning: Duplicate check failed: {e}")
+        return {"is_duplicate": False, "duplicate_details": None}
+
+
+async def fetch_profile_context(state: DraftState) -> dict:
+    """Node 3: Retrieve relevant profile chunks via RAG."""
+    import asyncio
+    try:
+        job_info = state["job_info"]
+        query = (
+            f"{job_info.get('role', '')} "
+            f"{job_info.get('requirements', '')} "
+            f"{job_info.get('description', '')}"
+        )
+        chunks = await asyncio.to_thread(vectorstore.query_profile, query, k=5)
+        context = "\n\n---\n\n".join(chunks) if chunks else "No profile data available."
+        return {"profile_context": context}
+    except Exception as e:
+        return {"profile_context": f"Profile retrieval failed: {str(e)}"}
+
+
+async def generate_cover_email(state: DraftState) -> dict:
+    """Node 4: Generate personalized cover email using Gemini."""
+    try:
+        job_info = state["job_info"]
+        profile_context = state.get("profile_context", "")
+        email = await llm_service.generate_cover_email(job_info, profile_context)
+        return {"cover_email": email, "draft_status": "drafted"}
+    except Exception as e:
+        return {
+            "cover_email": None,
+            "error": f"Email generation failed: {str(e)}",
+            "draft_status": "error",
+        }

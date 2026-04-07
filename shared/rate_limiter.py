@@ -1,0 +1,80 @@
+"""Async Token-Bucket Rate Limiter for Gemini API."""
+
+import asyncio
+import time
+from collections import deque
+import logging
+from google.api_core.exceptions import ResourceExhausted
+
+logger = logging.getLogger(__name__)
+
+class GeminiRateLimiter:
+    """Token-bucket rate limiter enforcing MAX_RPM."""
+    
+    def __init__(self, max_rpm: int):
+        self._max_rpm = max_rpm
+        self._timestamps: deque = deque()
+        self._lock = asyncio.Lock()
+
+    async def acquire(self):
+        """Wait until we have capacity within the RPM window."""
+        async with self._lock:
+            now = time.time()
+            # Purge timestamps older than 60s
+            while self._timestamps and now - self._timestamps[0] > 60:
+                self._timestamps.popleft()
+                
+            if len(self._timestamps) >= self._max_rpm:
+                # Need to wait until the oldest slot expires
+                wait_time = 60 - (now - self._timestamps[0])
+                if wait_time > 0:
+                    logger.info(f"Rate limit reached ({self._max_rpm} RPM). Waiting {wait_time:.1f}s...")
+                    await asyncio.sleep(wait_time)
+                
+                # After waiting, the oldest slot is definitely expired
+                self._timestamps.popleft()
+                
+            self._timestamps.append(time.time())
+
+    async def call_with_rate_limit(self, func, *args, max_retries: int = 3, base_delay: float = 4.0, **kwargs):
+        """Execute func with rate-limiting and exponential backoff retry."""
+        import google.api_core.exceptions
+        
+        for attempt in range(max_retries):
+            # Always acquire a token before generating content
+            await self.acquire()
+            
+            try:
+                # If func is async, await it. Otherwise run in executor to avoid blocking the loop
+                if asyncio.iscoroutinefunction(func):
+                    return await func(*args, **kwargs)
+                else:
+                    return await asyncio.to_thread(func, *args, **kwargs)
+                    
+            except ResourceExhausted as e:
+                # 429 Quota Exceeded
+                if attempt == max_retries - 1:
+                    logger.error(f"Gemini API rate limit exceeded after {max_retries} attempts.")
+                    raise RuntimeError("AI service is temporarily busy. Please try again in ~30 seconds.") from e
+                
+                delay = base_delay * (2 ** attempt)
+                logger.warning(f"ResourceExhausted (429). Retry {attempt + 1}/{max_retries} after {delay}s...")
+                await asyncio.sleep(delay)
+                
+            except Exception as e:
+                if attempt == max_retries - 1:
+                    logger.error(f"Gemini API call failed: {e}")
+                    raise e
+                    
+                delay = base_delay * (2 ** attempt)
+                logger.warning(f"API Error: {e}. Retry {attempt + 1}/{max_retries} after {delay}s...")
+                await asyncio.sleep(delay)
+
+# Singleton instance initialized lazily
+_rate_limiter = None
+
+def get_limiter(max_rpm: int) -> GeminiRateLimiter:
+    global _rate_limiter
+    if _rate_limiter is None:
+        _rate_limiter = GeminiRateLimiter(max_rpm)
+    return _rate_limiter

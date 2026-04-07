@@ -1,0 +1,46 @@
+import pytest
+import asyncio
+import time
+from shared.rate_limiter import GeminiRateLimiter
+
+@pytest.mark.asyncio
+async def test_rate_limiter_acquires_tokens():
+    # Allow 5 requests per minute
+    limiter = GeminiRateLimiter(max_rpm=5)
+    
+    start = time.time()
+    
+    # Should acquire 5 tokens immediately
+    for _ in range(5):
+        await limiter.acquire()
+        
+    duration = time.time() - start
+    assert duration < 1.0, "First 5 tokens should be acquired immediately without waiting"
+
+@pytest.mark.asyncio
+async def test_call_with_rate_limit_success():
+    limiter = GeminiRateLimiter(max_rpm=10)
+    
+    async def mock_llm_call():
+        return {"response": "success"}
+        
+    result = await limiter.call_with_rate_limit(mock_llm_call)
+    assert result == {"response": "success"}
+
+@pytest.mark.asyncio
+async def test_call_with_rate_limit_retries_on_error():
+    limiter = GeminiRateLimiter(max_rpm=10)
+    
+    attempts = 0
+    async def mock_failing_llm_call():
+        nonlocal attempts
+        attempts += 1
+        if attempts < 3:
+            raise Exception("Temporary failure")
+        return {"response": "success after retry"}
+        
+    # Use small delay for test
+    result = await limiter.call_with_rate_limit(mock_failing_llm_call, max_retries=3, base_delay=0.1)
+    
+    assert attempts == 3
+    assert result == {"response": "success after retry"}

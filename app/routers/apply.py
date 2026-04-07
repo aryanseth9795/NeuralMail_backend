@@ -4,6 +4,7 @@ POST /apply/batch   → segment, extract, dedup, draft emails → return preview
 POST /apply/confirm → send approved emails → log to DB
 """
 
+import asyncio
 import uuid
 import base64
 import os
@@ -120,7 +121,7 @@ async def apply_unified(text: Optional[str] = Form(None), files: Optional[List[U
             segments = [{"job_index": 0, "page_indices": [0], "text_content": ""}]
         else:
             try:
-                segments = llm_service.segment_jobs(all_images)
+                segments = await asyncio.to_thread(llm_service.segment_jobs, all_images)
             except Exception as e:
                 print(f"Segmentation failed: {e}")
                 segments = [{"job_index": i, "page_indices": [i], "text_content": ""} for i in range(len(all_images))]
@@ -150,7 +151,7 @@ async def apply_unified(text: Optional[str] = Form(None), files: Optional[List[U
                 "draft_status": "processing",
             }
 
-            result = draft_graph.invoke(initial_state)
+            result = await asyncio.to_thread(draft_graph.invoke, initial_state)
 
             draft = DraftResponse(
                 draft_id=draft_id,
@@ -217,7 +218,7 @@ async def apply_regenerate(request: BatchRegenerateRequest):
 
     # Call LLM to regenerate
     try:
-        new_drafts = llm_service.regenerate_batch(drafts_json, feedback, profile_context)
+        new_drafts = await asyncio.to_thread(llm_service.regenerate_batch, drafts_json, feedback, profile_context)
     except Exception as e:
         import traceback
         traceback.print_exc()

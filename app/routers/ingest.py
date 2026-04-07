@@ -1,9 +1,11 @@
 """Ingest router — profile document ingestion and status."""
 
-from fastapi import APIRouter, UploadFile, File
-from typing import List, Optional
-import tempfile
+import asyncio
 import os
+import tempfile
+from typing import List, Optional
+
+from fastapi import APIRouter, UploadFile, File
 
 from app.config import get_settings
 from app.utils.parsers import parse_pdf, read_docx, read_text_file, _chunk_text
@@ -71,7 +73,7 @@ def _parse_uploaded_file(content: bytes, filename: str) -> List[dict]:
 @router.get("/profile/status")
 async def profile_status():
     """Return the current profile ingestion status (chunk count + sources)."""
-    try:
+    def _check_status():
         _init()
         count = _profile_collection.count()
         if count == 0:
@@ -92,6 +94,9 @@ async def profile_status():
             "sources": sources,
             "message": f"Profile ready: {count} chunks from {len(sources)} file(s).",
         }
+
+    try:
+        return await asyncio.to_thread(_check_status)
     except Exception as e:
         return {"status": "error", "chunks": 0, "sources": [], "message": str(e)}
 
@@ -169,7 +174,7 @@ async def ingest_profile_docs(files: Optional[List[UploadFile]] = File(None)):
             _save_uploaded_file(content, filename)
 
             # Parse for RAG ingestion
-            file_chunks = _parse_uploaded_file(content, filename)
+            file_chunks = await asyncio.to_thread(_parse_uploaded_file, content, filename)
             if file_chunks:
                 chunks.extend(file_chunks)
             else:
@@ -198,7 +203,7 @@ async def ingest_profile_docs(files: Optional[List[UploadFile]] = File(None)):
             "sources": [],
         }
 
-    count = ingest_profile(chunks)
+    count = await asyncio.to_thread(ingest_profile, chunks)
     sources = list({c["metadata"]["source"] for c in chunks})
 
     return {
