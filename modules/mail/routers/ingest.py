@@ -2,6 +2,7 @@
 
 from fastapi import APIRouter, UploadFile, File
 from typing import List, Optional
+import asyncio
 import tempfile
 import os
 
@@ -121,7 +122,7 @@ async def ingest_profile_docs(files: Optional[List[UploadFile]] = File(None)):
     if not chunks:
         return {"status": "warning", "message": "No parseable content found.", "chunks_ingested": 0, "sources": []}
 
-    count = ingest_profile(chunks)
+    count = await asyncio.to_thread(ingest_profile, chunks)
     sources = list({c["metadata"]["source"] for c in chunks})
     return {"status": "success", "message": f"Profile updated: {count} chunks from {len(sources)} file(s).",
             "chunks_ingested": count, "sources": sources, "skipped": skipped}

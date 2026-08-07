@@ -1,5 +1,6 @@
 """NeuralMailer apply router — two-phase HITL workflow."""
 
+import asyncio
 import uuid
 import base64
 import os
@@ -144,7 +145,7 @@ async def apply_regenerate(request: BatchRegenerateRequest):
     drafts_json = json.dumps(drafts_list, indent=2)
     combined_query = " ".join([d.get("job_info", {}).get("role", "") for d in drafts_list])
     try:
-        chunks = vectorstore.query_profile(combined_query, k=5)
+        chunks = await asyncio.to_thread(vectorstore.query_profile, combined_query, k=5)
         profile_context = "\n\n---\n\n".join(chunks) if chunks else ""
     except Exception:
         profile_context = ""
@@ -208,7 +209,7 @@ async def apply_confirm(request: ConfirmRequest):
                 attachment_paths=attachments or None,
             )
             try:
-                vectorstore.log_application(job_info, draft_id)
+                await asyncio.to_thread(vectorstore.log_application, job_info, draft_id)
             except Exception as e:
                 print(f"Warning: ChromaDB log failed: {e}")
             try:

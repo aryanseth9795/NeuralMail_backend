@@ -1,5 +1,6 @@
 """Neural AI Form Fill Router for Chrome Extension."""
 
+import asyncio
 import uuid
 from datetime import datetime
 
@@ -63,7 +64,7 @@ async def fill_form(payload: FillFormRequest):
 
     # Fetch profile context from ChromaDB
     context_query = f"Experience and skills for role {role} at {company}"
-    chunks = vectorstore.query_profile(context_query, k=8)
+    chunks = await asyncio.to_thread(vectorstore.query_profile, context_query, k=8)
     context = "\n\n---\n\n".join(chunks) if chunks else "No specific profile context."
 
     # Call the batch API
