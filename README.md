@@ -345,8 +345,7 @@ jobber-ai/
 │   │   │   │   └── validator.py   # Answer validation (MCQ/checkbox matching)
 │   │   │   └── utils/
 │   │   │       ├── agent_parser.py  # LLM batch answer generation
-│   │   │       ├── prompts.py       # Form-specific prompts
-│   │   │       └── crypto.py        # Encryption utilities
+│   │   │       └── prompts.py       # Form-specific prompts
 │   │   └── job_scraping/          # 🔍 Job Scraping Engine
 │   │       ├── routers/
 │   │       │   └── scrape.py      # /api/scraper/scrape + listings
@@ -360,8 +359,7 @@ jobber-ai/
 │   │   ├── llm.py                 # Gemini API: vision, text gen, embeddings
 │   │   ├── vectorstore.py         # ChromaDB: ingest, query, dedup, log
 │   │   ├── mongodb.py             # Motor: 7 collections, 20+ operations
-│   │   ├── rate_limiter.py        # Token-bucket + exponential backoff
-│   │   └── setup.py               # Shared initialization
+│   │   └── rate_limiter.py        # Token-bucket + exponential backoff
 │   ├── uploads/                   # Resume + cover letter PDFs
 │   ├── chroma_data/               # ChromaDB persistent storage
 │   └── requirements.txt

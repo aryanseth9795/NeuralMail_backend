@@ -70,9 +70,11 @@ class GeminiRateLimiter:
                 logger.warning(f"API Error: {e}. Retry {attempt + 1}/{max_retries} after {delay}s...")
                 await asyncio.sleep(delay)
 
-# Registry of limiters, keyed so callers with different keys (e.g. different
-# users' API keys/quotas in Phase 1.3) get independent token buckets instead
-# of sharing one process-wide global.
+# Registry of limiters, keyed by an arbitrary string identifier chosen by the
+# caller (e.g. a user_id in Phase 1.3) so different callers get independent
+# token buckets instead of sharing one process-wide global. The key must
+# never be a secret (e.g. an API key) — it identifies a bucket, not a
+# credential, and may end up in logs or process state.
 _limiters: dict[str, GeminiRateLimiter] = {}
 
 def get_limiter(key: str, max_rpm: int) -> GeminiRateLimiter:
