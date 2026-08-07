@@ -70,11 +70,19 @@ class FakeUserStore:
 
 
 @pytest.fixture
-def client(monkeypatch):
+def fake_store(monkeypatch):
+    """The in-memory fake, exposed on its own so a test that needs to poke
+    at storage directly (e.g. simulating a user deleted out from under a
+    still-valid token) can reach it without re-wiring the monkeypatches."""
     fake = FakeUserStore()
     monkeypatch.setattr(store, "get_user_by_email", fake.get_user_by_email)
     monkeypatch.setattr(store, "get_user_by_id", fake.get_user_by_id)
     monkeypatch.setattr(store, "create_user", fake.create_user)
+    return fake
+
+
+@pytest.fixture
+def client(fake_store):
     return TestClient(main.app)  # no `with`: lifespan (Mongo) never runs
 
 
@@ -215,3 +223,46 @@ def test_me_response_exact_key_set_excludes_password_hash_and_settings(client):
 
     body = r.json()
     assert set(body.keys()) == {"id", "email", "created_at"}
+
+
+# ── Brief-specified behaviours that need their own coverage ──
+
+
+def test_me_401_when_users_record_was_deleted_after_token_issued(client, fake_store):
+    """A structurally valid, unexpired access token whose user has since
+    been deleted must still be rejected — get_current_user() looks the
+    user up on every request, it doesn't just trust the token."""
+    reg = _register(client)
+    access_token = reg.json()["access_token"]
+
+    # Confirm the token works before the user disappears.
+    r = client.get(ME_URL, headers=_auth_header(access_token))
+    assert r.status_code == 200
+    user_id = r.json()["id"]
+
+    # Simulate the row vanishing from Mongo out from under a still-valid
+    # token (deletion isn't implemented anywhere in this task's scope —
+    # this reaches into the fake's storage directly to simulate "gone").
+    del fake_store._users[user_id]
+
+    r = client.get(ME_URL, headers=_auth_header(access_token))
+    assert r.status_code == 401
+
+
+def test_register_returns_409_when_create_user_hits_the_race_window(client, monkeypatch):
+    """router.py pre-checks get_user_by_email() before calling
+    create_user(), but store.create_user() can still raise
+    EmailAlreadyExistsError if another registration for the same email
+    lands in the window between that check and the insert (the real
+    store.py translates Mongo's unique-index DuplicateKeyError into this
+    exception for exactly that race). This exercises that second,
+    otherwise-dead 409 branch in router.py directly, independent of
+    FakeUserStore's own (non-racy) duplicate handling."""
+
+    async def _raise_duplicate(email, password_hash):
+        raise store.EmailAlreadyExistsError(email)
+
+    monkeypatch.setattr(store, "create_user", _raise_duplicate)
+
+    r = _register(client, email="race-window@example.com")
+    assert r.status_code == 409

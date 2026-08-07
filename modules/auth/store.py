@@ -7,6 +7,7 @@ monkeypatch this module and exercise the full register/login/refresh/me
 flow without a running MongoDB.
 """
 
+import asyncio
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -16,6 +17,13 @@ from pymongo.errors import DuplicateKeyError
 
 from modules.auth.models import UserSettings
 from shared.mongodb import get_db
+
+# Bound on how long ensure_indexes() will wait for Mongo during startup.
+# shared/mongodb.py's client is created with no serverSelectionTimeoutMS,
+# so it inherits PyMongo's 30s default — and we're explicitly told not to
+# change that shared client (it would alter timeout behaviour for every
+# other caller in the app). asyncio.wait_for bounds *this* call only.
+_INDEX_CREATION_TIMEOUT_SECONDS = 5
 
 
 class EmailAlreadyExistsError(Exception):
@@ -28,27 +36,43 @@ async def ensure_indexes() -> None:
     """Create the unique index on users.email.
 
     Idempotent (create_index is a no-op if the index already exists in the
-    same shape) and must never crash app startup: Mongo may be briefly
-    unreachable, or — during the Atlas migration — not running at all in
-    dev. Log and continue, same tolerance the app already has elsewhere.
+    same shape) and must never crash app startup, or stall it for long: if
+    Mongo is unreachable (e.g. localhost while the owner migrates to
+    Atlas), this must fail fast rather than block every boot for PyMongo's
+    default 30s server-selection timeout. Log and continue.
     """
     try:
         db = get_db()
-        await db.users.create_index("email", unique=True)
+        await asyncio.wait_for(
+            db.users.create_index("email", unique=True),
+            timeout=_INDEX_CREATION_TIMEOUT_SECONDS,
+        )
     except Exception as e:
         print(f"Warning: could not ensure users.email index: {e}")
 
 
 def _reattach_utc(doc: Optional[dict]) -> Optional[dict]:
     """The shared Motor client is created without tz_aware=True (see
-    shared/mongodb.py), so datetimes read back from BSON come back naive —
-    even though we always write created_at as datetime.now(timezone.utc).
-    Reattach UTC tzinfo on read so callers (and the schema, which documents
-    created_at as timezone-aware UTC) get what they expect, without having
-    to change the client's global tz_aware setting for every other
-    collection in the app."""
-    if doc is not None and isinstance(doc.get("created_at"), datetime) and doc["created_at"].tzinfo is None:
-        doc["created_at"] = doc["created_at"].replace(tzinfo=timezone.utc)
+    shared/mongodb.py), so every datetime read back from BSON comes back
+    naive — even though we always write our own datetimes (created_at
+    today; more fields will follow in later tasks) as
+    datetime.now(timezone.utc). Reattach UTC tzinfo on read so callers get
+    what the documented shape promises ("timezone-aware UTC"), without
+    changing the client's global tz_aware setting for every other
+    collection in the app.
+
+    Iterates every top-level field rather than special-casing
+    "created_at" by name, so it doesn't silently stop working the moment
+    a second datetime field (updated_at, last_login_at, ...) is added to
+    this document in a later task. See the task report for why the real
+    fix is tz_aware=True on the shared client, and why that's out of
+    scope here.
+    """
+    if doc is None:
+        return doc
+    for key, value in doc.items():
+        if isinstance(value, datetime) and value.tzinfo is None:
+            doc[key] = value.replace(tzinfo=timezone.utc)
     return doc
 
 
