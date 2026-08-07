@@ -8,7 +8,7 @@ import os
 
 from modules.mail.config import get_settings
 from modules.mail.utils.parsers import parse_pdf, read_docx, read_text_file, _chunk_text, load_profile_docs
-from shared.vectorstore import ingest_profile, _init, _profile_collection
+from shared import vectorstore
 
 router = APIRouter(tags=["Profile"])
 UPLOADS_DIR = "./uploads"
@@ -56,16 +56,16 @@ def _parse_uploaded_file(content: bytes, filename: str) -> List[dict]:
 @router.get("/profile/status")
 async def profile_status():
     try:
-        _init()
-        count = _profile_collection.count()
-        if count == 0:
-            return {"status": "empty", "chunks": 0, "sources": [], "message": "No profile ingested yet."}
-        result = _profile_collection.get(include=["metadatas"])
-        sources = list({m.get("source", "unknown") for m in result["metadatas"]})
-        return {"status": "ready", "chunks": count, "sources": sources,
-                "message": f"Profile ready: {count} chunks from {len(sources)} file(s)."}
+        status = await asyncio.to_thread(vectorstore.get_profile_status)
     except Exception as e:
         return {"status": "error", "chunks": 0, "sources": [], "message": str(e)}
+
+    if status["status"] == "empty":
+        return {**status, "message": "No profile ingested yet."}
+
+    count = status["chunks"]
+    sources = status["sources"]
+    return {**status, "message": f"Profile ready: {count} chunks from {len(sources)} file(s)."}
 
 
 @router.get("/profile/uploads")
@@ -122,7 +122,7 @@ async def ingest_profile_docs(files: Optional[List[UploadFile]] = File(None)):
     if not chunks:
         return {"status": "warning", "message": "No parseable content found.", "chunks_ingested": 0, "sources": []}
 
-    count = await asyncio.to_thread(ingest_profile, chunks)
+    count = await asyncio.to_thread(vectorstore.ingest_profile, chunks)
     sources = list({c["metadata"]["source"] for c in chunks})
     return {"status": "success", "message": f"Profile updated: {count} chunks from {len(sources)} file(s).",
             "chunks_ingested": count, "sources": sources, "skipped": skipped}
