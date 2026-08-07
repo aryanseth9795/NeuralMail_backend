@@ -39,7 +39,7 @@ def normalize_jobspy_row(row, target_role: str) -> Dict[str, Any]:
         "company_name": clean_str(row.get("company")),
         "company_detail": clean_str(row.get("company_industry")) or "Unknown",
         "salary": salary_str,
-        "location": f"{clean_str(row.get('location'))} ({clean_str(row.get('job_type'))})".strip(" ()"),
+        "location": (f"{clean_str(row.get('location'))} ({clean_str(row.get('job_type'))})" if clean_str(row.get('job_type')) else clean_str(row.get('location'))),
         "experience_required": "",
         "other_requirements": "",
         "hr_email_or_number": clean_str(row.get("emails")),
