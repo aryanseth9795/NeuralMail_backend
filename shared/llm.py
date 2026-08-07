@@ -9,12 +9,15 @@ import json
 import re
 import time
 import base64
+import logging
 from typing import List, Optional
 
 import google.generativeai as genai
 
 from shared.config import get_shared_settings
 from shared.rate_limiter import get_limiter
+
+logger = logging.getLogger(__name__)
 
 
 def _get_client():
@@ -47,7 +50,7 @@ def _parse_json_response(text: str) -> dict:
             text = text[:-3]
         text = text.strip()
 
-    print(f"RAW LLM JSON OUTPUT:\n{text}\n")
+    logger.debug(f"RAW LLM JSON OUTPUT:\n{text}\n")
     try:
         return json.loads(text)
     except json.JSONDecodeError as e:
@@ -151,7 +154,7 @@ async def generate_text_safe(prompt: str, temperature: float = 0.4, fallback: di
     try:
         return await generate_text(prompt, temperature)
     except Exception as e:
-        print(f"Warning: LLM generation failed: {e}")
+        logger.warning(f"LLM generation failed: {e}")
         return fallback or {}
 
 
