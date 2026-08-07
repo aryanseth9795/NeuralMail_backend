@@ -11,6 +11,7 @@ __pycache__/
 .venv/
 venv/
 env/
+.pytest_cache/
 
 # Next.js
 frontend/node_modules/
