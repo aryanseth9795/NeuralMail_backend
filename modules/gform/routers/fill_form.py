@@ -2,7 +2,7 @@
 
 import asyncio
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
@@ -103,7 +103,7 @@ async def fill_form(payload: FillFormRequest):
         "questions": [q.model_dump() for q in payload.questions],
         "answers": [a.model_dump() for a in answers],
         "status": "filled",
-        "filled_at": datetime.utcnow(),
+        "filled_at": datetime.now(timezone.utc),
     }
     await mongodb.save_form_session(session_id, session_record)
 

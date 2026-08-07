@@ -3,7 +3,7 @@
 Used by both NeuralMailer and NeuralAgent microservices.
 """
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -45,7 +45,7 @@ async def save_batch(batch_id: str, drafts: List[dict]) -> None:
     await db.batches.insert_one({
         "_id": batch_id,
         "drafts": drafts,
-        "created_at": datetime.utcnow(),
+        "created_at": datetime.now(timezone.utc),
         "status": "pending_review",
     })
 
@@ -59,7 +59,7 @@ async def update_batch_status(batch_id: str, status: str) -> None:
     db = get_db()
     await db.batches.update_one(
         {"_id": batch_id},
-        {"$set": {"status": status, "updated_at": datetime.utcnow()}},
+        {"$set": {"status": status, "updated_at": datetime.now(timezone.utc)}},
     )
 
 
@@ -67,7 +67,7 @@ async def update_batch_drafts(batch_id: str, drafts: list) -> None:
     db = get_db()
     await db.batches.update_one(
         {"_id": batch_id},
-        {"$set": {"drafts": drafts, "updated_at": datetime.utcnow()}},
+        {"$set": {"drafts": drafts, "updated_at": datetime.now(timezone.utc)}},
     )
 
 
@@ -75,7 +75,7 @@ async def update_batch_drafts(batch_id: str, drafts: list) -> None:
 
 async def save_application(record: dict) -> str:
     db = get_db()
-    record["applied_at"] = datetime.utcnow()
+    record["applied_at"] = datetime.now(timezone.utc)
     result = await db.applications.insert_one(record)
     return str(result.inserted_id)
 
@@ -127,7 +127,7 @@ async def update_application_status(app_id: str, status: str) -> bool:
     try:
         result = await db.applications.update_one(
             {"_id": ObjectId(app_id)},
-            {"$set": {"status": status, "updated_at": datetime.utcnow()}},
+            {"$set": {"status": status, "updated_at": datetime.now(timezone.utc)}},
         )
         return result.modified_count > 0
     except Exception:
@@ -145,7 +145,7 @@ async def delete_application(app_id: str) -> bool:
 
 async def get_dashboard_stats() -> dict:
     db = get_db()
-    now = datetime.utcnow()
+    now = datetime.now(timezone.utc)
     week_ago = now - timedelta(days=7)
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
 
@@ -177,7 +177,7 @@ async def save_form_session(preview_id: str, data: dict) -> None:
     """Save a form-fill session for user review."""
     db = get_db()
     data["preview_id"] = preview_id
-    data["created_at"] = datetime.utcnow()
+    data["created_at"] = datetime.now(timezone.utc)
     await db.form_sessions.insert_one({"_id": preview_id, **data})
 
 
@@ -193,7 +193,7 @@ async def get_form_session(preview_id: str) -> Optional[dict]:
 async def update_form_session(preview_id: str, updates: dict) -> None:
     """Update a form-fill session."""
     db = get_db()
-    updates["updated_at"] = datetime.utcnow()
+    updates["updated_at"] = datetime.now(timezone.utc)
     await db.form_sessions.update_one(
         {"_id": preview_id},
         {"$set": updates},
@@ -224,7 +224,7 @@ async def list_form_sessions(skip: int = 0, limit: int = 20) -> dict:
 async def save_form_application(record: dict) -> str:
     """Save a completed form-fill application record."""
     db = get_db()
-    record["filled_at"] = datetime.utcnow()
+    record["filled_at"] = datetime.now(timezone.utc)
     result = await db.form_applications.insert_one(record)
     return str(result.inserted_id)
 
@@ -272,7 +272,7 @@ async def get_applications_by_date_range(
 async def save_reapplication(record: dict) -> str:
     """Save a completed re-application to the isolated reapplications collection."""
     db = get_db()
-    record["reapplied_at"] = datetime.utcnow()
+    record["reapplied_at"] = datetime.now(timezone.utc)
     result = await db.reapplications.insert_one(record)
     return str(result.inserted_id)
 
