@@ -19,6 +19,10 @@ class DraftState(TypedDict):
 
     # After RAG retrieval
     profile_context: Optional[str]
+    # True if profile retrieval failed but the draft continued anyway
+    # (degraded-but-honest). Distinct from `error`, which flags hard
+    # failures that the API surfaces as a failed draft.
+    profile_degraded: Optional[bool]
 
     # After email generation
     cover_email: Optional[dict]

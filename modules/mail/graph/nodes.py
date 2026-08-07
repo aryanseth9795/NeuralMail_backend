@@ -70,7 +70,12 @@ async def fetch_profile_context(state: DraftState) -> dict:
         context = "\n\n---\n\n".join(chunks) if chunks else "No profile data available."
         return {"profile_context": context}
     except Exception as e:
-        return {"profile_context": f"Profile retrieval failed: {str(e)}"}
+        # Degraded-but-honest: never feed the exception text to the LLM as
+        # if it were the candidate's profile. Flag the degradation instead
+        # of setting `error`, which would surface as a failed draft even
+        # though generate_cover_email can still succeed.
+        print(f"Warning: Profile retrieval failed: {e}")
+        return {"profile_context": "", "profile_degraded": True}
 
 
 async def generate_cover_email(state: DraftState) -> dict:
