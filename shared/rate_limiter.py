@@ -70,11 +70,12 @@ class GeminiRateLimiter:
                 logger.warning(f"API Error: {e}. Retry {attempt + 1}/{max_retries} after {delay}s...")
                 await asyncio.sleep(delay)
 
-# Singleton instance initialized lazily
-_rate_limiter = None
+# Registry of limiters, keyed so callers with different keys (e.g. different
+# users' API keys/quotas in Phase 1.3) get independent token buckets instead
+# of sharing one process-wide global.
+_limiters: dict[str, GeminiRateLimiter] = {}
 
-def get_limiter(max_rpm: int) -> GeminiRateLimiter:
-    global _rate_limiter
-    if _rate_limiter is None:
-        _rate_limiter = GeminiRateLimiter(max_rpm)
-    return _rate_limiter
+def get_limiter(key: str, max_rpm: int) -> GeminiRateLimiter:
+    if key not in _limiters:
+        _limiters[key] = GeminiRateLimiter(max_rpm)
+    return _limiters[key]

@@ -26,7 +26,9 @@ def _get_client():
 def _get_limiter_instance():
     """Get initialized rate limiter."""
     settings = get_shared_settings()
-    return get_limiter(settings.max_rpm)
+    # "global" is a placeholder key until Phase 1.3 introduces per-user API
+    # keys/quotas, at which point this becomes the user's id.
+    return get_limiter("global", settings.max_rpm)
 
 
 def _parse_json_response(text: str) -> dict:
