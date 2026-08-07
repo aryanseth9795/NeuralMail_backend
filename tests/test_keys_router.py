@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 
 import httpx
 import pytest
+from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 
 import main
@@ -33,9 +34,19 @@ from shared import crypto
 ME_KEYS_URL = "/api/auth/me/keys"
 
 USER_ID = "1"
+OTHER_USER_ID = "2"
 GEMINI_KEY = "gemini-test-key-not-a-real-credential"
 RESEND_KEY = "resend-test-key-not-a-real-credential"
 SHORT_KEY = "abc123"  # 6 chars — well under the 12-char masking threshold
+
+
+def _undecryptable_ciphertext() -> str:
+    """A syntactically valid Fernet token, but encrypted under a key that
+    isn't the one tests/conftest.py configured for this test session — so
+    crypto.decrypt() (which always reads the *currently configured*
+    ENCRYPTION_KEY) will raise InvalidToken on it, the same way it would
+    for a value left over from a key rotation or an env mixup."""
+    return Fernet(Fernet.generate_key()).encrypt(b"unreachable-plaintext").decode("ascii")
 
 
 def _default_settings(**overrides) -> dict:
@@ -78,11 +89,18 @@ class FakeUserStore:
     async def get_user_by_id(self, user_id: str):
         return self._users.get(user_id)
 
-    async def update_user_settings(self, user_id: str, updates: dict):
+    async def update_user_settings(self, user_id: str, updates: dict) -> bool:
+        """Mirrors the real store's return contract: True if the write
+        matched an existing user (or there was nothing to write), False if
+        the user is gone — the fake's stand-in for the real
+        `result.matched_count > 0` check."""
+        if not updates:
+            return True
         user = self._users.get(user_id)
         if user is None:
-            return
+            return False
         user["settings"].update(updates)
+        return True
 
 
 @pytest.fixture
@@ -272,6 +290,153 @@ def test_put_empty_body_changes_nothing(client, fake_store):
     assert fake_store._users[USER_ID]["settings"]["gemini_api_key"] == existing_ciphertext
 
 
+# ── PUT: user deleted mid-write -> 404, not a silent 200 ──
+
+
+async def _matches_nothing(user_id: str, updates: dict) -> bool:
+    """Stands in for the real store when the update_one() it wraps
+    matched zero documents — the user was deleted between
+    get_current_user() resolving it and this write reaching Mongo."""
+    return False
+
+
+def test_put_returns_404_when_user_deleted_out_from_under_the_write(client, monkeypatch):
+    monkeypatch.setattr(keys_service, "validate_gemini_key", _ok_validator())
+    monkeypatch.setattr(store, "update_user_settings", _matches_nothing)
+
+    r = client.put(ME_KEYS_URL, json={"gemini_api_key": GEMINI_KEY}, headers=_auth_header())
+
+    assert r.status_code == 404
+
+
+# ── PUT: input normalization (empty/whitespace keys rejected before any
+#    validation or store call happens) ──
+
+
+def test_put_empty_string_gemini_key_rejected_as_422_not_sent_to_provider(client, monkeypatch):
+    calls = []
+
+    async def _tracking_validator(key: str) -> None:
+        calls.append(key)
+
+    monkeypatch.setattr(keys_service, "validate_gemini_key", _tracking_validator)
+
+    r = client.put(ME_KEYS_URL, json={"gemini_api_key": ""}, headers=_auth_header())
+
+    assert r.status_code == 422
+    assert calls == []  # never reached the validator — rejected at the schema
+
+
+def test_put_whitespace_only_resend_key_rejected_as_422(client, monkeypatch):
+    calls = []
+
+    async def _tracking_validator(key: str) -> None:
+        calls.append(key)
+
+    monkeypatch.setattr(keys_service, "validate_resend_key", _tracking_validator)
+
+    r = client.put(ME_KEYS_URL, json={"resend_api_key": "   "}, headers=_auth_header())
+
+    assert r.status_code == 422
+    assert calls == []
+
+
+def test_put_gemini_key_with_surrounding_whitespace_is_stripped_before_validation(
+    client, monkeypatch, fake_store
+):
+    seen = []
+
+    async def _capturing_validator(key: str) -> None:
+        seen.append(key)
+
+    monkeypatch.setattr(keys_service, "validate_gemini_key", _capturing_validator)
+
+    r = client.put(
+        ME_KEYS_URL, json={"gemini_api_key": f"  {GEMINI_KEY}\n"}, headers=_auth_header()
+    )
+
+    assert r.status_code == 200, r.text
+    assert seen == [GEMINI_KEY]  # whitespace stripped before it ever reached the validator
+    assert crypto.decrypt(fake_store._users[USER_ID]["settings"]["gemini_api_key"]) == GEMINI_KEY
+
+
+# ── Cross-user isolation ──
+
+
+def test_put_for_one_user_never_touches_another_users_stored_settings(client, monkeypatch, fake_store):
+    fake_store.seed(OTHER_USER_ID)
+    monkeypatch.setattr(keys_service, "validate_gemini_key", _ok_validator())
+
+    r = client.put(ME_KEYS_URL, json={"gemini_api_key": GEMINI_KEY}, headers=_auth_header(USER_ID))
+    assert r.status_code == 200, r.text
+
+    # The other user's stored settings are untouched at the store level...
+    assert fake_store._users[OTHER_USER_ID]["settings"]["gemini_api_key"] is None
+
+    # ...and their own GET reflects that — not user 1's key.
+    other_response = client.get(ME_KEYS_URL, headers=_auth_header(OTHER_USER_ID))
+    assert other_response.status_code == 200
+    other_body = other_response.json()
+    assert other_body["gemini_configured"] is False
+    assert other_body["gemini_api_key"] is None
+    assert GEMINI_KEY not in other_response.text
+
+
+def test_get_keys_is_scoped_to_the_bearer_tokens_own_user(client, fake_store):
+    fake_store.seed(OTHER_USER_ID, gemini_api_key=crypto.encrypt(GEMINI_KEY))
+
+    # USER_ID has nothing configured; OTHER_USER_ID does. Each token must
+    # only ever see its own user's settings.
+    mine = client.get(ME_KEYS_URL, headers=_auth_header(USER_ID))
+    theirs = client.get(ME_KEYS_URL, headers=_auth_header(OTHER_USER_ID))
+
+    assert mine.status_code == 200
+    assert mine.json()["gemini_configured"] is False
+
+    assert theirs.status_code == 200
+    assert theirs.json()["gemini_configured"] is True
+    assert theirs.json()["gemini_api_key"] == keys_service.mask_key(GEMINI_KEY)
+
+
+# ── Undecryptable stored value: recoverable, never a 500 ──
+
+
+def test_get_keys_undecryptable_stored_value_renders_sentinel_not_500(client, fake_store):
+    fake_store._users[USER_ID]["settings"]["gemini_api_key"] = _undecryptable_ciphertext()
+
+    r = client.get(ME_KEYS_URL, headers=_auth_header())
+
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["gemini_configured"] is True
+    assert body["gemini_api_key"] == keys_service.UNDECRYPTABLE_DISPLAY_VALUE
+
+
+def test_put_partial_update_succeeds_even_when_sibling_stored_key_is_undecryptable(
+    client, monkeypatch, fake_store
+):
+    """The bug this guards against: writing resend_api_key must not 500
+    just because building the *response* tries to mask an unrelated,
+    already-broken gemini_api_key. A write that succeeded must be reported
+    as succeeding."""
+    fake_store._users[USER_ID]["settings"]["gemini_api_key"] = _undecryptable_ciphertext()
+    monkeypatch.setattr(keys_service, "validate_resend_key", _ok_validator())
+
+    r = client.put(ME_KEYS_URL, json={"resend_api_key": RESEND_KEY}, headers=_auth_header())
+
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["resend_configured"] is True
+    assert body["gemini_configured"] is True
+    assert body["gemini_api_key"] == keys_service.UNDECRYPTABLE_DISPLAY_VALUE
+
+    # The write that *did* succeed is actually persisted, not swallowed by
+    # the sibling field's decrypt failure.
+    stored_resend = fake_store._users[USER_ID]["settings"]["resend_api_key"]
+    assert stored_resend is not None
+    assert crypto.decrypt(stored_resend) == RESEND_KEY
+
+
 # ── Masking rule ──
 
 
@@ -458,3 +623,115 @@ async def test_validate_resend_key_401_raises_invalid(monkeypatch):
 async def test_validate_resend_key_accepts_200(monkeypatch):
     monkeypatch.setattr(httpx, "AsyncClient", _client_returning(httpx.Response(200, json={})))
     await keys_service.validate_resend_key(RESEND_KEY)  # must not raise
+
+
+async def test_validate_gemini_key_403_raises_invalid(monkeypatch):
+    monkeypatch.setattr(
+        httpx, "AsyncClient", _client_returning(httpx.Response(403, json={"error": {"message": "Forbidden"}}))
+    )
+    with pytest.raises(keys_service.InvalidProviderKey):
+        await keys_service.validate_gemini_key(GEMINI_KEY)
+
+
+async def test_validate_resend_key_403_raises_invalid(monkeypatch):
+    monkeypatch.setattr(
+        httpx, "AsyncClient", _client_returning(httpx.Response(403, json={"message": "Forbidden"}))
+    )
+    with pytest.raises(keys_service.InvalidProviderKey):
+        await keys_service.validate_resend_key(RESEND_KEY)
+
+
+# ── Status-code classification: a provider outage must not be reported as
+#    an invalid key just because it happened to arrive as an HTTP response
+#    instead of a socket error. 5xx, 429, and any status this module
+#    doesn't specifically recognize all map to ProviderUnavailableError. ──
+
+
+async def test_validate_gemini_key_500_maps_to_503_not_400(monkeypatch):
+    monkeypatch.setattr(
+        httpx, "AsyncClient", _client_returning(httpx.Response(500, text="Internal Server Error"))
+    )
+    with pytest.raises(keys_service.ProviderUnavailableError):
+        await keys_service.validate_gemini_key(GEMINI_KEY)
+
+
+async def test_validate_gemini_key_429_maps_to_503_not_400(monkeypatch):
+    monkeypatch.setattr(
+        httpx, "AsyncClient", _client_returning(httpx.Response(429, text="Too Many Requests"))
+    )
+    with pytest.raises(keys_service.ProviderUnavailableError):
+        await keys_service.validate_gemini_key(GEMINI_KEY)
+
+
+async def test_validate_gemini_key_unrecognized_status_maps_to_503_not_400(monkeypatch):
+    """A status this module has no specific opinion about (simulating,
+    e.g., a CDN/WAF page in front of the real API) must not be treated as
+    proof the key is bad — see keys_service._check_response's
+    asymmetric-risk comment: when unsure, don't accuse the key."""
+    monkeypatch.setattr(
+        httpx, "AsyncClient", _client_returning(httpx.Response(418, text="I'm a teapot"))
+    )
+    with pytest.raises(keys_service.ProviderUnavailableError):
+        await keys_service.validate_gemini_key(GEMINI_KEY)
+
+
+async def test_validate_resend_key_500_maps_to_503_not_400(monkeypatch):
+    monkeypatch.setattr(
+        httpx, "AsyncClient", _client_returning(httpx.Response(500, text="Internal Server Error"))
+    )
+    with pytest.raises(keys_service.ProviderUnavailableError):
+        await keys_service.validate_resend_key(RESEND_KEY)
+
+
+async def test_validate_resend_key_429_maps_to_503_not_400(monkeypatch):
+    monkeypatch.setattr(
+        httpx, "AsyncClient", _client_returning(httpx.Response(429, text="Too Many Requests"))
+    )
+    with pytest.raises(keys_service.ProviderUnavailableError):
+        await keys_service.validate_resend_key(RESEND_KEY)
+
+
+async def test_validate_resend_key_502_html_page_maps_to_503_and_is_truncated(monkeypatch):
+    """Simulates a WAF/CDN 502 page in front of Resend: a large HTML body,
+    not JSON. Must map to 503 (not 400 — this says nothing about the key)
+    and must not paste the entire page into the exception message."""
+    huge_html_page = "<html><body>" + ("Bad Gateway. " * 500) + "</body></html>"
+    assert len(huge_html_page) > 1000
+    monkeypatch.setattr(
+        httpx, "AsyncClient", _client_returning(httpx.Response(502, text=huge_html_page))
+    )
+
+    with pytest.raises(keys_service.ProviderUnavailableError) as exc_info:
+        await keys_service.validate_resend_key(RESEND_KEY)
+
+    # The message carries some context (truncated provider text) but is
+    # nowhere near the size of the original page.
+    assert len(str(exc_info.value)) < 400
+
+
+# ── keys_service.get_user_key(): the single fetch-and-decrypt-with-guard
+#    accessor. router.py's _masked_field uses it; Task 1.3 is expected to
+#    reuse this exact function for real per-user LLM/email calls. ──
+
+
+def test_get_user_key_raises_not_configured_when_field_is_none():
+    user = {"settings": {"gemini_api_key": None}}
+    with pytest.raises(keys_service.KeyNotConfigured):
+        keys_service.get_user_key(user, "gemini_api_key")
+
+
+def test_get_user_key_raises_not_configured_when_settings_missing_entirely():
+    user = {}
+    with pytest.raises(keys_service.KeyNotConfigured):
+        keys_service.get_user_key(user, "gemini_api_key")
+
+
+def test_get_user_key_returns_decrypted_plaintext_for_a_valid_stored_key():
+    user = {"settings": {"gemini_api_key": crypto.encrypt(GEMINI_KEY)}}
+    assert keys_service.get_user_key(user, "gemini_api_key") == GEMINI_KEY
+
+
+def test_get_user_key_raises_undecryptable_for_a_key_from_a_different_encryption_key():
+    user = {"settings": {"gemini_api_key": _undecryptable_ciphertext()}}
+    with pytest.raises(keys_service.KeyUndecryptable):
+        keys_service.get_user_key(user, "gemini_api_key")

@@ -79,6 +79,27 @@ class UpdateKeysRequest(BaseModel):
     sender_email: Optional[EmailStr] = None
     reply_to_email: Optional[EmailStr] = None
 
+    @field_validator("gemini_api_key", "resend_api_key")
+    @classmethod
+    def _strip_and_reject_blank(cls, v: Optional[str]) -> Optional[str]:
+        """Strip surrounding whitespace and reject an empty/whitespace-only
+        result. Two concrete failures this prevents: (1) `""` would
+        otherwise survive `exclude_none` in the router (it's not None) and
+        trigger a real, pointless outbound validation request; (2) a
+        trailing newline (easy to paste in from a terminal/`.env`) makes
+        httpx's header-building raise `LocalProtocolError` when sent as
+        Resend's Authorization header — that's malformed *input*, not a
+        provider outage, but LocalProtocolError subclasses httpx.HTTPError
+        and would otherwise be reported to the user as a 503. Reject it
+        here, at the schema boundary, before it ever reaches keys_service.
+        """
+        if v is None:
+            return v
+        v = v.strip()
+        if not v:
+            raise ValueError("API key must not be empty or whitespace-only")
+        return v
+
 
 class KeysResponse(BaseModel):
     """GET/PUT /me/keys response shape. `gemini_api_key` / `resend_api_key`

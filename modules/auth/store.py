@@ -112,7 +112,7 @@ async def create_user(email: str, password_hash: bytes) -> dict:
     return doc
 
 
-async def update_user_settings(user_id: str, updates: dict) -> None:
+async def update_user_settings(user_id: str, updates: dict) -> bool:
     """Apply a partial update to users.<id>.settings via `$set` on
     individually dotted fields (`settings.<field>`) — never a
     whole-subdocument replace. That's what makes PUT /api/auth/me/keys a
@@ -126,18 +126,23 @@ async def update_user_settings(user_id: str, updates: dict) -> None:
     fields) — this function does no encryption itself, matching the rest
     of this module's job of being the only thing that touches Mongo.
 
-    No-ops without touching Mongo if `updates` is empty. Also no-ops for a
-    malformed user_id, mirroring get_user_by_id's same defensive
-    ObjectId(...) guard — unreachable in practice, since router.py only
-    ever calls this with an id it just read off a get_current_user()
-    -resolved document.
+    Returns:
+        True if the update matched an existing user document (or
+        `updates` was empty, so there was nothing to fail). False if the
+        user_id was malformed, or — the real case callers must handle —
+        the user document was deleted between get_current_user()
+        resolving it earlier in the same request and this write actually
+        reaching Mongo. Callers must check this and surface a 404 rather
+        than reporting success for a write that touched nothing; a
+        discarded `update_one` result would silently do exactly that.
     """
     if not updates:
-        return
+        return True
     db = get_db()
     try:
         oid = ObjectId(user_id)
     except (InvalidId, TypeError):
-        return
+        return False
     set_doc = {f"settings.{field}": value for field, value in updates.items()}
-    await db.users.update_one({"_id": oid}, {"$set": set_doc})
+    result = await db.users.update_one({"_id": oid}, {"$set": set_doc})
+    return result.matched_count > 0

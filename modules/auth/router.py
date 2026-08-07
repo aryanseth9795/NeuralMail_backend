@@ -106,17 +106,30 @@ def _masked_field(stored_settings: dict, plaintext_overrides: dict, field: str) 
     Prefers a value just validated in *this* request — it's already
     plaintext in memory (we just used it to call the provider), so there's
     no need to write it, then immediately read and decrypt it back.
-    Otherwise decrypts what's already stored. Either way, the plaintext
-    only ever exists as a local inside this call to keys_service.mask_key()
-    — it's never assigned to anything this function (or its caller)
-    returns or logs. Returns None if the field has never been configured.
+    Otherwise defers to keys_service.get_user_key() for the stored value.
+    Either way, the plaintext only ever exists as a local inside this call
+    to keys_service.mask_key() — it's never assigned to anything this
+    function (or its caller) returns or logs.
+
+    Returns None if the field has never been configured. Returns
+    keys_service.UNDECRYPTABLE_DISPLAY_VALUE — never raises, never 500s —
+    if a value is stored but can't be decrypted under the current
+    ENCRYPTION_KEY: that's a recoverable state (overwrite it with a fresh
+    PUT), not grounds for taking the whole request down. This matters for
+    PUT specifically, not just GET: a partial update that successfully
+    validates and writes field A must not 500 while rendering the response
+    just because sibling field B happens to be undecryptable — the write
+    that succeeded must not be reported as a failure.
     """
     if field in plaintext_overrides:
         return keys_service.mask_key(plaintext_overrides[field])
-    ciphertext = stored_settings.get(field)
-    if not ciphertext:
+    try:
+        plaintext = keys_service.get_user_key({"settings": stored_settings}, field)
+    except keys_service.KeyNotConfigured:
         return None
-    return keys_service.mask_key(crypto.decrypt(ciphertext))
+    except keys_service.KeyUndecryptable:
+        return keys_service.UNDECRYPTABLE_DISPLAY_VALUE
+    return keys_service.mask_key(plaintext)
 
 
 def _to_keys_response(stored_settings: dict, plaintext_overrides: Optional[dict] = None) -> KeysResponse:
@@ -148,14 +161,24 @@ async def update_keys(request: UpdateKeysRequest, current_user: dict = Depends(g
     provided = request.model_dump(exclude_unset=True, exclude_none=True)
     to_store: dict = {}
 
+    # `from None`: InvalidProviderKey/ProviderUnavailableError's own
+    # __cause__ can chain back to the raw httpx.RequestError from the
+    # failed call — which, for Gemini, carries a `.request.url` containing
+    # the plaintext key in its query string (that's the provider's own API
+    # shape, not a choice made here). Nothing today prints that chain, but
+    # `from None` stops it from riding along on the HTTPException we raise
+    # here rather than relying on every downstream consumer (APM,
+    # exception middleware, ...) to respect __suppress_context__.
     if "gemini_api_key" in provided:
         key = provided["gemini_api_key"]
         try:
             await keys_service.validate_gemini_key(key)
         except keys_service.InvalidProviderKey as e:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from None
         except keys_service.ProviderUnavailableError as e:
-            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e)
+            ) from None
         to_store["gemini_api_key"] = crypto.encrypt(key)
 
     if "resend_api_key" in provided:
@@ -163,9 +186,11 @@ async def update_keys(request: UpdateKeysRequest, current_user: dict = Depends(g
         try:
             await keys_service.validate_resend_key(key)
         except keys_service.InvalidProviderKey as e:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from None
         except keys_service.ProviderUnavailableError as e:
-            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e)
+            ) from None
         to_store["resend_api_key"] = crypto.encrypt(key)
 
     if "sender_email" in provided:
@@ -176,7 +201,15 @@ async def update_keys(request: UpdateKeysRequest, current_user: dict = Depends(g
     # Every provided key has now passed provider validation (or we've
     # already returned a 400/503 above) — only now do we touch the store.
     if to_store:
-        await store.update_user_settings(str(current_user["_id"]), to_store)
+        updated = await store.update_user_settings(str(current_user["_id"]), to_store)
+        if not updated:
+            # The user document vanished between get_current_user()
+            # resolving it and this write landing (deleted out from under
+            # a still-valid token — the same class of race
+            # test_me_401_when_users_record_was_deleted_after_token_issued
+            # covers for GET /me). Reporting 200 here would claim a write
+            # that never happened.
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
     stored_settings = dict(current_user.get("settings") or {})
     stored_settings.update(to_store)

@@ -30,6 +30,13 @@ pyjwt==2.10.1
 email-validator==2.2.0
 bcrypt==5.0.0
 
+# HTTP client (Task 1.2: provider key validation via httpx directly, no
+# provider SDKs — see modules/auth/keys_service.py). Previously only a
+# transitive dependency (and listed in requirements-dev.txt for tests);
+# now imported directly in production code, so it needs to be a direct
+# dependency here too.
+httpx==0.28.1
+
 # Parsing
 PyMuPDF==1.25.1
 python-docx==1.1.2
