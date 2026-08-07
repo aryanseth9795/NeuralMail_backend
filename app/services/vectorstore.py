@@ -59,17 +59,23 @@ def ingest_profile(chunks: List[dict]) -> int:
     Returns:
         Number of chunks ingested
     """
+    global _profile_collection
     _init()
 
     if not chunks:
         return 0
 
-    # Clear existing profile data and re-ingest
-    existing = _profile_collection.count()
-    if existing > 0:
-        all_ids = _profile_collection.get()["ids"]
-        if all_ids:
-            _profile_collection.delete(ids=all_ids)
+    # FULL REFRESH: Delete and re-create the entire collection to force
+    # ChromaDB to rebuild its in-memory HNSW index from scratch.
+    # A simple delete-by-ids + add can leave stale embeddings in the
+    # cached index, causing query_profile to return old resume data.
+    ef = _get_embedding_function()
+    _client.delete_collection(name="user_profile")
+    _profile_collection = _client.create_collection(
+        name="user_profile",
+        embedding_function=ef,
+        metadata={"hnsw:space": "cosine"},
+    )
 
     ids = [f"profile_{i}" for i in range(len(chunks))]
     documents = [c["text"] for c in chunks]

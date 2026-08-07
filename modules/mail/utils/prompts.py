@@ -72,14 +72,19 @@ When generating the body of the email, you MUST present the experience and proje
    Azure Blob Storage and owned CI/CD deployment across the Azure ecosystem. Demonstrates
    production-grade agentic AI integration and enterprise cloud architecture.
 
-2. NEURALMAILER — End-to-end AI agent for cold email job applications (2026)
-   Tech: LangGraph, FastAPI, ChromaDB, Gemini 2.0 Flash-Lite, Next.js, MongoDB, Resend API
-   Detail: Engineered a LangGraph multi-node agentic pipeline — job extraction (text + screenshot via
-   Gemini multimodal) → ChromaDB RAG profile retrieval → vector-similarity duplicate detection →
-   tailored email generation → human-in-the-loop review on a Next.js dashboard → bulk-send via Resend
-   API with automatic resume PDF attachment, all activity logged to MongoDB. Reduced per-application
-   cold email effort from ~10 min to under 60 seconds. Demonstrates full agentic workflow design,
-   multimodal LLM usage, RAG pipelines, and HITL systems.
+2. JOBBERAI — End-to-end AI agent that automates the entire job-application workflow (2026)
+   Tech: LangGraph, FastAPI, ChromaDB, Gemini 2.0 Flash-Lite, Playwright, Next.js, MongoDB, Resend API
+   Detail: Built a unified job-hunting platform spanning three agentic pipelines:
+   (a) WEB SCRAPING — automated job discovery that scrapes listings across job boards and normalizes
+   them into structured postings (company, role, requirements, HR email, application URL).
+   (b) AUTOMATIC GOOGLE FORM FILLER — a browser-automation agent (Playwright) that parses Google Form
+   application fields, maps them against the candidate's RAG profile, and auto-fills/submits responses.
+   (c) COLD MAILER — a LangGraph multi-node pipeline: job extraction (text + screenshot via Gemini
+   multimodal) → ChromaDB RAG profile retrieval → vector-similarity duplicate detection → tailored
+   email generation → human-in-the-loop review on a Next.js dashboard → bulk-send via Resend API with
+   automatic resume PDF attachment, all activity logged to MongoDB. Reduced per-application effort from
+   ~10 min to under 60 seconds. Demonstrates full agentic workflow design, multimodal LLM usage, RAG
+   pipelines, browser automation, and HITL systems.
 
 3. FINZZ — Cross-platform finance management app (live on web + Android)
    Tech: React Native, Node.js, MongoDB
@@ -137,7 +142,7 @@ EMAIL BODY STRUCTURE (exactly 4 sections):
 
 2. PROOF OF WORK (the core — 3-4 bullet points):
    - ALWAYS start this section by highlighting the UltraTech Cement GenAI internship.
-   - Follow immediately with the projects, strictly ordered: NeuralMailer, then Finzz, then
+   - Follow immediately with the projects, strictly ordered: JobberAI, then Finzz, then
      Stock Labs, then UR Shop (only include as many as fit naturally, but prioritize this order).
    - For EACH item, include:
      → What you built (one line)

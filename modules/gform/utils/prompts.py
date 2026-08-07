@@ -35,7 +35,8 @@ Respond in clean JSON format:
 {{
   "category": "ONE_OF_CATEGORIES"
 }}
-"""
+""" 
+
 
 FORM_ANSWER_PROMPT = """
 You are an AI applying for a job on my behalf.

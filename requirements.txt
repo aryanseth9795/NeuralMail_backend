@@ -36,3 +36,7 @@ playwright-stealth
 beautifulsoup4
 lxml
 cryptography>=42.0.0
+
+jobspy==0.31.0
+
+

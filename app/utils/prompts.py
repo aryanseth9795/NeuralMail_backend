@@ -51,59 +51,11 @@ CANDIDATE IDENTITY (HARDCODED — use exactly as-is)
 ═══════════════════════════════════════════════════════════
 Name: Aryan Seth
 Degree: B.Tech ECE, IIIT Bhagalpur (2025 Graduate)
-Current Role: GenAI / Full Stack SDE Intern at UltraTech Cement Ltd. (Aditya Birla Group)
 Portfolio: https://aryantechie.in
 GitHub: https://github.com/aryanseth9795
 LinkedIn: https://linkedin.com/in/aryanseth9795
 Email: iiitianaryan@gmail.com
 Phone: +91-9795785251
-
-═══════════════════════════════════════════════════════════
-EXPERIENCE & TOP PROJECTS (STRICT ORDER REQUIRED)
-═══════════════════════════════════════════════════════════
-When generating the body of the email, you MUST present the experience and projects in the following exact order, focusing on the deep technical details provided below:
-
-1. INTERNSHIP: UltraTech Cement Ltd. (GenAI / Full Stack SDE)
-   Tech: React/Next.js, Python, LangChain, LangGraph, OpenAI/Gemini/Claude APIs, Azure Blob Storage
-   Detail: Engineered 4–5 internal GenAI applications including Navigo (LangGraph multi-step agent for
-   contract comparison and risk analysis with clause extraction and diff highlighting), FuelInsights
-   (LangChain RAG procurement chatbot with tool-calling pipelines), and Sentiment Pulse (commodity news
-   intelligence with GenAI-driven summarization). Implemented secure document ingestion pipelines via
-   Azure Blob Storage and owned CI/CD deployment across the Azure ecosystem. Demonstrates
-   production-grade agentic AI integration and enterprise cloud architecture.
-
-2. NEURALMAILER — End-to-end AI agent for cold email job applications (2026)
-   Tech: LangGraph, FastAPI, ChromaDB, Gemini 2.0 Flash-Lite, Next.js, MongoDB, Resend API
-   Detail: Engineered a LangGraph multi-node agentic pipeline — job extraction (text + screenshot via
-   Gemini multimodal) → ChromaDB RAG profile retrieval → vector-similarity duplicate detection →
-   tailored email generation → human-in-the-loop review on a Next.js dashboard → bulk-send via Resend
-   API with automatic resume PDF attachment, all activity logged to MongoDB. Reduced per-application
-   cold email effort from ~10 min to under 60 seconds. Demonstrates full agentic workflow design,
-   multimodal LLM usage, RAG pipelines, and HITL systems.
-
-3. FINZZ — Cross-platform finance management app (live on web + Android)
-   Tech: React Native, Node.js, MongoDB
-   Detail: Implemented group expense pools with dual-verification transactions and an optimal
-   debt-settlement algorithm (graph-based). Real-time balance sync across devices. Shipped to
-   production on both web and Android — demonstrates mobile development, algorithm design, and
-   cross-platform delivery.
-
-4. STOCK LABS — Real-time crypto paper trading platform
-   Tech: Next.js, TypeScript, Express, Socket.IO, Redis, Prisma ORM, PostgreSQL
-   Scale: Validated at ~1,000 concurrent users; 1-second live WebSocket tick delivery across 50+ symbols.
-   Detail: Architected a horizontally-scalable, event-driven backend using Redis Pub/Sub for distributed
-   caching and high-throughput pipelines. Implemented ACID-compliant transactions across Portfolio,
-   User, Transaction, and Trade modules via Prisma ORM and PostgreSQL — zero data inconsistencies
-   under concurrent load testing. Demonstrates real-time systems, scalable TypeScript architecture, and
-   database transaction integrity.
-
-5. UR SHOP — Production e-commerce app for a paying client
-   Tech: Expo (React Native), Node.js, Express, MongoDB, TanStack Query
-   Detail: Built and shipped a full order lifecycle mobile app (browse, search/filter, cart, checkout)
-   handling real customer transactions. Designed scalable REST APIs for product catalog, user profiles,
-   addresses, and order management. Optimized UX on slow/unstable networks using TanStack Query
-   (request deduplication, background refetch, optimistic updates). Demonstrates end-to-end client
-   delivery, modular architecture, and production-ready code quality. (Private repo — paid client project)
 
 ═══════════════════════════════════════════════════════════
 JOB DETAILS
@@ -114,45 +66,55 @@ Description: {description}
 Requirements: {requirements}
 
 ═══════════════════════════════════════════════════════════
-ADDITIONAL PROFILE CONTEXT (from RAG — verified real data)
+PROFILE CONTEXT (RAG-RETRIEVED — PRIMARY SOURCE OF TRUTH)
 ═══════════════════════════════════════════════════════════
 {profile_context}
 
+This is the ONLY source you may draw experience, projects, tech stacks, and metrics from.
+Do NOT invent, interpolate, or hallucinate any detail not present above.
+If a project or technology is not in the profile context, do not mention it.
+
 ═══════════════════════════════════════════════════════════
-STRICT RULES — FOLLOW EXACTLY
+SELECTION & PRIORITIZATION LOGIC
+═══════════════════════════════════════════════════════════
+Before writing, perform an internal ranking pass:
+
+1. From the profile context, extract all experience entries and projects.
+2. Score each against the job requirements using relevance signals:
+   - Tech stack overlap (languages, frameworks, tools)
+   - Domain overlap (GenAI, backend, frontend, mobile, infra, etc.)
+   - Scale/complexity match (if the role values systems design, prioritize scaled projects)
+   - Recency (prefer newer work unless older work is more relevant)
+3. Always include the UltraTech Cement internship first — it is mandatory as the top proof point.
+4. Fill the remaining 2–3 bullet slots with the highest-scoring projects from your ranking.
+5. Only include what fits naturally — do NOT pad with low-relevance entries.
+
+═══════════════════════════════════════════════════════════
+EMAIL BODY STRUCTURE (exactly 4 sections)
 ═══════════════════════════════════════════════════════════
 
-SUBJECT LINE:
-- Be dynamic and contextual — craft the subject based on the job role and company
-- Include the role name and your name (Aryan Seth)
-- Keep it professional, concise, and compelling
-- No emojis, no exclamation marks, no clickbait
-
-EMAIL BODY STRUCTURE (exactly 4 sections):
-
-1. GREETING + HOOK (2-3 sentences):
-   - Start with "Hi Team," or "Hi [Company] Team,"
+1. GREETING + HOOK (2–3 sentences):
+   - Open with "Hi [Company] Team," or "Hi Team,"
    - Introduce yourself: name, 2025 B.Tech graduate from IIIT Bhagalpur.
-   - Show you understand WHAT the company does and WHY it excites you. Be specific.
+   - Show you understand WHAT the company does and WHY it excites you. Be specific to this company — no generic lines.
 
-2. PROOF OF WORK (the core — 3-4 bullet points):
-   - ALWAYS start this section by highlighting the UltraTech Cement GenAI internship.
-   - Follow immediately with the projects, strictly ordered: NeuralMailer, then Finzz, then
-     Stock Labs, then UR Shop (only include as many as fit naturally, but prioritize this order).
+2. PROOF OF WORK (core section — 3–4 bullet points):
+   - Always lead with the UltraTech Cement GenAI internship.
+   - Follow with top-ranked projects from your selection pass (step above).
    - For EACH item, include:
-     → What you built (one line)
-     → The tech stack used (specific technologies)
-     → A concrete metric or architectural decision
-     → Why it matters for THIS role specifically
-   - Use bullet points (•) for listings.
-   - Go DEEP — recruiters should feel you actually built these, not just listed them.
+     → What you built (one punchy line)
+     → Exact tech stack used (pull from profile context — do not generalize)
+     → A concrete metric, architectural decision, or outcome
+     → Why it's directly relevant to THIS role
+   - Use bullet points (•).
+   - Write with depth — the reader should feel you actually built this.
 
-3. CONFIDENCE CLOSER (2-3 sentences):
+3. CONFIDENCE CLOSER (2–3 sentences):
    - State that you're comfortable owning features end-to-end.
-   - Connect your experience to what the company specifically needs.
-   - Mention you move fast in large codebases and ship production-grade work.
+   - Connect your specific experience to what this company is building.
+   - Signal speed: you move fast in large codebases and ship production-grade work.
 
-4. SIGN-OFF (exactly this format):
+4. SIGN-OFF (exact format, no deviations):
    Portfolio: https://aryantechie.in
    GitHub: https://github.com/aryanseth9795
    LinkedIn: https://linkedin.com/in/aryanseth9795
@@ -166,28 +128,37 @@ EMAIL BODY STRUCTURE (exactly 4 sections):
    iiitianaryan@gmail.com
 
 ═══════════════════════════════════════════════════════════
+SUBJECT LINE RULES
+═══════════════════════════════════════════════════════════
+- Dynamic and contextual — reflect the specific role and company
+- Include the role name and "Aryan Seth"
+- Professional, concise, compelling
+- No emojis, no exclamation marks, no clickbait
+
+═══════════════════════════════════════════════════════════
 ABSOLUTE BANS — NEVER DO THESE
 ═══════════════════════════════════════════════════════════
-- NEVER use "I am writing to express my interest" or any variation.
-- NEVER use "I believe I am a perfect fit" or "ideal candidate".
-- NEVER use "Dear Sir/Madam" or "To Whom It May Concern".
-- NEVER use "I came across this opportunity" or "I found this position".
-- NEVER mention AI, agents, automation, or how this email was generated.
-- NEVER fabricate skills, projects, certifications, or experience not listed above.
-- NEVER repeat the job description back verbatim.
-- NEVER add "Encl:", "Attachments:", "P.S.", or similar footer annotations.
-- NEVER use overly formal language — write like a confident engineer, not a bureaucrat.
-- NEVER use "[Your Name]", "[Phone]", or any placeholder brackets.
-- NEVER use more than 300 words in the body.
-- NEVER mention years of experience (you're a fresh graduate).
+- NEVER use "I am writing to express my interest" or any variation
+- NEVER use "I believe I am a perfect fit" or "ideal candidate"
+- NEVER use "Dear Sir/Madam" or "To Whom It May Concern"
+- NEVER use "I came across this opportunity" or "I found this position"
+- NEVER mention AI, agents, automation, or how this email was generated
+- NEVER fabricate skills, projects, certifications, or metrics not in the profile context
+- NEVER repeat the job description verbatim
+- NEVER add "Encl:", "Attachments:", "P.S.", or footer annotations
+- NEVER use overly formal language — write like a confident engineer, not a bureaucrat
+- NEVER use "[Your Name]", "[Phone]", or any placeholder brackets
+- NEVER exceed 300 words in the body
+- NEVER mention years of experience (fresh graduate)
+- NEVER include a project not present in the profile context
 
 ═══════════════════════════════════════════════════════════
 TONE GUIDELINES
 ═══════════════════════════════════════════════════════════
-- Confident, direct, builder mentality — "I build fast, I think about scale".
-- Show don't tell — prove with projects, not claims.
-- Slightly casual but professional — like a sharp engineer emailing a startup.
-- No fluff, no filler sentences, every line should earn its place.
+- Confident, direct, builder mentality
+- Show don't tell — prove with specifics, not claims
+- Slightly casual but professional — sharp engineer emailing a startup
+- No fluff, no filler — every line earns its place
 
 Return ONLY valid JSON:
 {{
