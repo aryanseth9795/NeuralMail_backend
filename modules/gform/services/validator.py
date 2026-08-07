@@ -1,7 +1,10 @@
 """Validation engine for generated form answers."""
 
+import logging
 from typing import List
 from modules.gform.models.form_models import FormField, FormAnswer, QuestionType
+
+logger = logging.getLogger(__name__)
 
 
 class AnswerValidator:
@@ -23,7 +26,7 @@ class AnswerValidator:
             # 1. Required check
             if field.is_required:
                 if not ans or not ans.answer:
-                    print(f"Validation failed: Required field '{field.question}' is empty.")
+                    logger.debug(f"Validation failed: required field_id={field.field_id!r} is empty.")
                     is_valid = False
                     continue
                     
@@ -46,7 +49,7 @@ class AnswerValidator:
                             break
                             
                     if not match:
-                        print(f"Validation failed: Answer '{given}' not found in options {field.options} for '{field.question}'")
+                        logger.debug(f"Validation failed: answer for field_id={field.field_id!r} not found in options.")
                         is_valid = False
                         
         return is_valid
