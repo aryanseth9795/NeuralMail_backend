@@ -22,6 +22,14 @@ class SharedSettings(BaseSettings):
     # Rate Limiting
     max_rpm: int = 15
 
+    # JWT Auth — jwt_secret has no usable default; auth code must raise
+    # rather than sign/verify with an empty secret. Generate one with:
+    #   python -c "import secrets; print(secrets.token_urlsafe(48))"
+    jwt_secret: str = ""
+    jwt_algorithm: str = "HS256"
+    access_token_expire_minutes: int = 15
+    refresh_token_expire_days: int = 30
+
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
 
 

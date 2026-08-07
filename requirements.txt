@@ -25,6 +25,11 @@ resend>=2.0.0
 python-dotenv==1.0.1
 pydantic-settings==2.7.1
 
+# Auth
+pyjwt==2.10.1
+email-validator==2.2.0
+bcrypt==5.0.0
+
 # Parsing
 PyMuPDF==1.25.1
 python-docx==1.1.2

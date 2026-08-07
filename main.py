@@ -1,6 +1,7 @@
 """FastAPI unified application entry point.
 
 Module structure:
+  - modules/auth      → /api/auth/*     (register/login/refresh/me)
   - modules/mail      → /api/mail/*     (email automation)
   - modules/gform     → /api/gform/*    (form filling)
   - modules/job_scraping → /api/scraper/* (job scraping)
@@ -21,6 +22,10 @@ from starlette.responses import Response
 
 from shared.mongodb import close_db
 
+# --- Auth module ---
+from modules.auth.router import router as auth_router
+from modules.auth import store as auth_store
+
 # --- Mail module ---
 from modules.mail.routers import ingest as mail_ingest
 from modules.mail.routers import apply as mail_apply
@@ -38,6 +43,7 @@ from modules.job_scraping.routers import scrape as job_scrape
 async def lifespan(app: FastAPI):
     """Startup and shutdown lifecycle handler."""
     print("Neural AI Modular Monorepo starting up...")
+    await auth_store.ensure_indexes()
     yield
     await close_db()
     print("👋 Shutting down...")
@@ -89,6 +95,9 @@ class FlexibleCORSMiddleware(BaseHTTPMiddleware):
         return response
 
 app.add_middleware(FlexibleCORSMiddleware)
+
+# ── Auth ──
+app.include_router(auth_router, prefix="/api/auth")
 
 # ── Mail: apply + jobs + shared ingest/profile ──
 app.include_router(mail_apply.router,   prefix="/api/mail")
