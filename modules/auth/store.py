@@ -110,3 +110,34 @@ async def create_user(email: str, password_hash: bytes) -> dict:
         raise EmailAlreadyExistsError(email) from e
     doc["_id"] = result.inserted_id
     return doc
+
+
+async def update_user_settings(user_id: str, updates: dict) -> None:
+    """Apply a partial update to users.<id>.settings via `$set` on
+    individually dotted fields (`settings.<field>`) — never a
+    whole-subdocument replace. That's what makes PUT /api/auth/me/keys a
+    genuine partial update: a request containing only `resend_api_key`
+    must not clear the stored Gemini key, and a whole-document `$set` (or
+    a replace_one) would do exactly that by dropping every field the
+    caller didn't send.
+
+    `updates` values are expected to already be in storage form (Fernet
+    ciphertext for the two key fields, plain strings for the two email
+    fields) — this function does no encryption itself, matching the rest
+    of this module's job of being the only thing that touches Mongo.
+
+    No-ops without touching Mongo if `updates` is empty. Also no-ops for a
+    malformed user_id, mirroring get_user_by_id's same defensive
+    ObjectId(...) guard — unreachable in practice, since router.py only
+    ever calls this with an id it just read off a get_current_user()
+    -resolved document.
+    """
+    if not updates:
+        return
+    db = get_db()
+    try:
+        oid = ObjectId(user_id)
+    except (InvalidId, TypeError):
+        return
+    set_doc = {f"settings.{field}": value for field, value in updates.items()}
+    await db.users.update_one({"_id": oid}, {"$set": set_doc})

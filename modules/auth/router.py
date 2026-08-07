@@ -5,17 +5,22 @@ Scope boundary (Task 1.1): this module is the lock, not the doors — no
 existing router gets Depends(get_current_user) here. That's Task 1.5.
 """
 
+from typing import Optional
+
 from fastapi import APIRouter, Depends, HTTPException, status
 
-from modules.auth import service, store
+from modules.auth import keys_service, service, store
 from modules.auth.deps import get_current_user
 from modules.auth.models import (
+    KeysResponse,
     LoginRequest,
     RefreshRequest,
     RegisterRequest,
     TokenPair,
+    UpdateKeysRequest,
     UserPublic,
 )
+from shared import crypto
 
 router = APIRouter(tags=["Auth"])
 
@@ -90,3 +95,97 @@ async def refresh(request: RefreshRequest):
 @router.get("/me", response_model=UserPublic)
 async def me(current_user: dict = Depends(get_current_user)):
     return _to_public(current_user)
+
+
+# ── Per-user provider keys (Task 1.2) ──
+
+
+def _masked_field(stored_settings: dict, plaintext_overrides: dict, field: str) -> Optional[str]:
+    """The masked display value for one key field.
+
+    Prefers a value just validated in *this* request — it's already
+    plaintext in memory (we just used it to call the provider), so there's
+    no need to write it, then immediately read and decrypt it back.
+    Otherwise decrypts what's already stored. Either way, the plaintext
+    only ever exists as a local inside this call to keys_service.mask_key()
+    — it's never assigned to anything this function (or its caller)
+    returns or logs. Returns None if the field has never been configured.
+    """
+    if field in plaintext_overrides:
+        return keys_service.mask_key(plaintext_overrides[field])
+    ciphertext = stored_settings.get(field)
+    if not ciphertext:
+        return None
+    return keys_service.mask_key(crypto.decrypt(ciphertext))
+
+
+def _to_keys_response(stored_settings: dict, plaintext_overrides: Optional[dict] = None) -> KeysResponse:
+    plaintext_overrides = plaintext_overrides or {}
+    gemini_masked = _masked_field(stored_settings, plaintext_overrides, "gemini_api_key")
+    resend_masked = _masked_field(stored_settings, plaintext_overrides, "resend_api_key")
+    return KeysResponse(
+        gemini_api_key=gemini_masked,
+        gemini_configured=gemini_masked is not None,
+        resend_api_key=resend_masked,
+        resend_configured=resend_masked is not None,
+        sender_email=stored_settings.get("sender_email"),
+        reply_to_email=stored_settings.get("reply_to_email"),
+    )
+
+
+@router.put("/me/keys", response_model=KeysResponse)
+async def update_keys(request: UpdateKeysRequest, current_user: dict = Depends(get_current_user)):
+    """Accepts any subset of {gemini_api_key, resend_api_key, sender_email,
+    reply_to_email}. Each provided API key is validated against its
+    provider *before* anything is written to the store — a rejected key
+    (or an unreachable provider) must leave the stored settings exactly as
+    they were. Fields the caller doesn't send are left untouched (see
+    store.update_user_settings's per-field `$set`)."""
+    # exclude_unset: a field the caller never mentioned in the JSON body is
+    # not a "clear this" instruction, it's "leave it alone" — that's the
+    # partial-update contract. exclude_none: an explicit `null` is treated
+    # the same way (this task adds no key-clearing feature).
+    provided = request.model_dump(exclude_unset=True, exclude_none=True)
+    to_store: dict = {}
+
+    if "gemini_api_key" in provided:
+        key = provided["gemini_api_key"]
+        try:
+            await keys_service.validate_gemini_key(key)
+        except keys_service.InvalidProviderKey as e:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+        except keys_service.ProviderUnavailableError as e:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
+        to_store["gemini_api_key"] = crypto.encrypt(key)
+
+    if "resend_api_key" in provided:
+        key = provided["resend_api_key"]
+        try:
+            await keys_service.validate_resend_key(key)
+        except keys_service.InvalidProviderKey as e:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
+        except keys_service.ProviderUnavailableError as e:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(e))
+        to_store["resend_api_key"] = crypto.encrypt(key)
+
+    if "sender_email" in provided:
+        to_store["sender_email"] = provided["sender_email"]
+    if "reply_to_email" in provided:
+        to_store["reply_to_email"] = provided["reply_to_email"]
+
+    # Every provided key has now passed provider validation (or we've
+    # already returned a 400/503 above) — only now do we touch the store.
+    if to_store:
+        await store.update_user_settings(str(current_user["_id"]), to_store)
+
+    stored_settings = dict(current_user.get("settings") or {})
+    stored_settings.update(to_store)
+    return _to_keys_response(stored_settings, plaintext_overrides=provided)
+
+
+@router.get("/me/keys", response_model=KeysResponse)
+async def get_keys(current_user: dict = Depends(get_current_user)):
+    """Masked view of the caller's stored provider settings, plus a
+    per-key `configured: bool`."""
+    stored_settings = current_user.get("settings") or {}
+    return _to_keys_response(stored_settings)

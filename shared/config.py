@@ -30,6 +30,13 @@ class SharedSettings(BaseSettings):
     access_token_expire_minutes: int = 15
     refresh_token_expire_days: int = 30
 
+    # Per-user secret encryption (Task 1.2) — the Fernet key shared/crypto.py
+    # uses to encrypt each user's own Gemini/Resend API keys before they're
+    # written to Mongo. Also has no usable default; shared/crypto.py must
+    # raise rather than encrypt/decrypt with an empty key. Generate one with:
+    #   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+    encryption_key: str = ""
+
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
 
 

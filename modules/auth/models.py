@@ -65,6 +65,37 @@ class LoginRequest(BaseModel):
         return _check_password_bytes(v)
 
 
+class UpdateKeysRequest(BaseModel):
+    """PUT /me/keys request body. Every field is optional, and this is a
+    genuine partial update: a field the caller omits leaves the
+    corresponding stored value untouched (see
+    store.update_user_settings — it $sets only the fields present here,
+    never the whole settings subdocument). API keys are validated against
+    their provider before anything is written; emails are not secrets and
+    aren't validated against anything external."""
+
+    gemini_api_key: Optional[str] = None
+    resend_api_key: Optional[str] = None
+    sender_email: Optional[EmailStr] = None
+    reply_to_email: Optional[EmailStr] = None
+
+
+class KeysResponse(BaseModel):
+    """GET/PUT /me/keys response shape. `gemini_api_key` / `resend_api_key`
+    here are always the *masked* display form (see
+    modules.auth.keys_service.mask_key) or None if never configured —
+    this model is never constructed from a plaintext key, by construction
+    of the router code that builds it. Emails are returned in full; they
+    aren't secrets."""
+
+    gemini_api_key: Optional[str] = None
+    gemini_configured: bool = False
+    resend_api_key: Optional[str] = None
+    resend_configured: bool = False
+    sender_email: Optional[str] = None
+    reply_to_email: Optional[str] = None
+
+
 class RefreshRequest(BaseModel):
     refresh_token: str
 
