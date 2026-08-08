@@ -20,7 +20,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
-from shared.mongodb import close_db
+from shared.mongodb import close_db, ensure_indexes as ensure_application_indexes
 
 # --- Auth module ---
 from modules.auth.router import router as auth_router
@@ -44,6 +44,10 @@ async def lifespan(app: FastAPI):
     """Startup and shutdown lifecycle handler."""
     print("Neural AI Modular Monorepo starting up...")
     await auth_store.ensure_indexes()
+    # Compound (user_id, ...) indexes for the now user-scoped applications
+    # queries. Like auth_store.ensure_indexes(), this never raises and is
+    # time-bounded, so an unreachable Mongo cannot block or break startup.
+    await ensure_application_indexes()
     yield
     await close_db()
     print("👋 Shutting down...")

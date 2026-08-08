@@ -1,15 +1,29 @@
-"""NeuralMailer jobs router."""
+"""NeuralMailer jobs router.
+
+Every route here is scoped to the authenticated caller. `user_id` is derived
+from `Depends(get_current_user)` and nothing else — it is never read from the
+path, the query string, or the body, so no request can ask for another user's
+rows however it is shaped.
+
+The three `{app_id}` routes are the ObjectId IDOR closed by Task 1.5a. The
+ownership check is inside the Mongo filter (see shared/mongodb.py), not a
+comparison here, so an id belonging to another user is indistinguishable from
+one that does not exist and falls through the *existing* "not found" branches
+below: **404, never 403** — a 403 would confirm the record exists.
+"""
 
 from typing import Optional
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
+
+from modules.auth.deps import get_current_user
 from shared import mongodb
 
 router = APIRouter(tags=["Jobs"])
 
 
 @router.get("/jobs/stats")
-async def get_job_stats():
-    return await mongodb.get_dashboard_stats()
+async def get_job_stats(current_user: dict = Depends(get_current_user)):
+    return await mongodb.get_dashboard_stats(user_id=str(current_user["_id"]))
 
 
 @router.get("/jobs")
@@ -19,29 +33,41 @@ async def list_jobs(
     status: Optional[str] = None,
     company: Optional[str] = None,
     search: Optional[str] = None,
+    current_user: dict = Depends(get_current_user),
 ):
-    return await mongodb.get_applications(skip=skip, limit=limit, status=status, company=company, search=search)
+    return await mongodb.get_applications(
+        skip=skip,
+        limit=limit,
+        status=status,
+        company=company,
+        search=search,
+        user_id=str(current_user["_id"]),
+    )
 
 
 @router.get("/jobs/{app_id}")
-async def get_job(app_id: str):
-    app = await mongodb.get_application(app_id)
+async def get_job(app_id: str, current_user: dict = Depends(get_current_user)):
+    app = await mongodb.get_application(app_id, user_id=str(current_user["_id"]))
     if not app:
         raise HTTPException(status_code=404, detail="Application not found")
     return app
 
 
 @router.patch("/jobs/{app_id}/status")
-async def update_job_status(app_id: str, status: str):
-    success = await mongodb.update_application_status(app_id, status)
+async def update_job_status(
+    app_id: str, status: str, current_user: dict = Depends(get_current_user)
+):
+    success = await mongodb.update_application_status(
+        app_id, status, user_id=str(current_user["_id"])
+    )
     if not success:
         raise HTTPException(status_code=404, detail="Application not found")
     return {"status": "updated", "new_status": status}
 
 
 @router.delete("/jobs/{app_id}")
-async def delete_job(app_id: str):
-    success = await mongodb.delete_application(app_id)
+async def delete_job(app_id: str, current_user: dict = Depends(get_current_user)):
+    success = await mongodb.delete_application(app_id, user_id=str(current_user["_id"]))
     if not success:
         raise HTTPException(status_code=404, detail="Application not found")
     return {"status": "deleted"}

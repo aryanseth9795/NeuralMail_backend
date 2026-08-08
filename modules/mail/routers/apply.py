@@ -1,4 +1,12 @@
-"""NeuralMailer apply router — two-phase HITL workflow."""
+"""NeuralMailer apply router — two-phase HITL workflow.
+
+Every route is behind `Depends(get_current_user)` and every batch it reads or
+writes is scoped to `str(current_user["_id"])`. The batch id travels in the
+request body between phase 1 and phase 2, so before Task 1.5a anyone holding
+one could regenerate — or *send* — from another user's approved drafts. That
+ownership check now lives in the Mongo filter, which is why `get_batch`
+returning None here is a plain 404 for both "no such batch" and "not yours".
+"""
 
 import asyncio
 import uuid
@@ -8,9 +16,9 @@ import tempfile
 import json
 from typing import List, Optional
 
-from fastapi import APIRouter, UploadFile, File, Form, HTTPException
+from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException
 
-from modules.auth.deps import get_gemini_api_key
+from modules.auth.deps import get_current_user, get_gemini_api_key
 from modules.mail.services import llm as llm_service
 from shared import vectorstore
 from modules.mail.services.email_service import send_email
@@ -62,11 +70,16 @@ async def _process_uploaded_files(files: List[UploadFile]) -> List[str]:
 
 
 @router.post("/apply/unified", response_model=BatchDraftResponse)
-async def apply_unified(text: Optional[str] = Form(None), files: Optional[List[UploadFile]] = File(None)):
+async def apply_unified(
+    text: Optional[str] = Form(None),
+    files: Optional[List[UploadFile]] = File(None),
+    current_user: dict = Depends(get_current_user),
+):
     """Phase 1: Accept text and/or images → extract → draft emails → return for review."""
     if not text and not files:
         raise HTTPException(status_code=400, detail="Must provide text or files")
 
+    user_id = str(current_user["_id"])
     batch_id = str(uuid.uuid4())
     api_key = get_gemini_api_key()
     all_images = []
@@ -127,7 +140,7 @@ async def apply_unified(text: Optional[str] = Form(None), files: Optional[List[U
         drafts.append(draft)
 
     try:
-        await mongodb.save_batch(batch_id, [d.model_dump() for d in drafts])
+        await mongodb.save_batch(batch_id, [d.model_dump() for d in drafts], user_id=user_id)
     except Exception as e:
         print(f"Warning: Failed to save batch: {e}")
 
@@ -135,9 +148,14 @@ async def apply_unified(text: Optional[str] = Form(None), files: Optional[List[U
 
 
 @router.post("/apply/regenerate", response_model=BatchDraftResponse)
-async def apply_regenerate(request: BatchRegenerateRequest):
+async def apply_regenerate(
+    request: BatchRegenerateRequest, current_user: dict = Depends(get_current_user)
+):
     """Regenerate drafts based on user feedback."""
-    batch = await mongodb.get_batch(request.batch_id)
+    user_id = str(current_user["_id"])
+    # Ownership check: a batch belonging to another user is not found, so the
+    # 404 below covers it — and the expensive LLM call never runs for it.
+    batch = await mongodb.get_batch(request.batch_id, user_id=user_id)
     if not batch:
         raise HTTPException(status_code=404, detail=f"Batch {request.batch_id} not found")
 
@@ -172,7 +190,9 @@ async def apply_regenerate(request: BatchRegenerateRequest):
         ))
 
     try:
-        await mongodb.update_batch_drafts(request.batch_id, [d.model_dump() for d in final_drafts])
+        await mongodb.update_batch_drafts(
+            request.batch_id, [d.model_dump() for d in final_drafts], user_id=user_id
+        )
     except Exception as e:
         print(f"Warning: Failed to update batch: {e}")
 
@@ -180,9 +200,12 @@ async def apply_regenerate(request: BatchRegenerateRequest):
 
 
 @router.post("/apply/confirm", response_model=ConfirmResponse)
-async def apply_confirm(request: ConfirmRequest):
+async def apply_confirm(request: ConfirmRequest, current_user: dict = Depends(get_current_user)):
     """Phase 2: Send approved emails → log applications."""
-    batch = await mongodb.get_batch(request.batch_id)
+    user_id = str(current_user["_id"])
+    # Ownership check before anything is sent: the batch must be this user's,
+    # or it is a 404 and no email leaves the building.
+    batch = await mongodb.get_batch(request.batch_id, user_id=user_id)
     if not batch:
         raise HTTPException(status_code=404, detail=f"Batch {request.batch_id} not found")
 
@@ -228,7 +251,7 @@ async def apply_confirm(request: ConfirmRequest):
                     "cover_email_subject": approved.cover_email.subject,
                     "cover_email_body": approved.cover_email.body,
                     "status": "applied",
-                })
+                }, user_id=user_id)
             except Exception as e:
                 print(f"Warning: MongoDB log failed: {e}")
             results.append(SendResult(draft_id=draft_id, status="sent"))
@@ -236,7 +259,7 @@ async def apply_confirm(request: ConfirmRequest):
             results.append(SendResult(draft_id=draft_id, status="failed", error=str(e)))
 
     try:
-        await mongodb.update_batch_status(request.batch_id, "completed")
+        await mongodb.update_batch_status(request.batch_id, "completed", user_id=user_id)
     except Exception:
         pass
 

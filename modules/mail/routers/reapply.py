@@ -2,6 +2,12 @@
 
 Phase 1: POST /api/mail/reapply/draft   → fetch past apps, re-draft cover emails
 Phase 2: POST /api/mail/reapply/confirm → send approved drafts, store to reapplications collection
+
+Both routes are behind `Depends(get_current_user)`. The date-range read in
+phase 1 is scoped to the caller for more than confidentiality: its results are
+re-drafted and, on approval in phase 2, actually emailed to a third-party HR
+address. Unscoped, one user could build and send real outbound mail from
+another user's application history.
 """
 
 import uuid
@@ -10,9 +16,9 @@ import os
 from datetime import datetime, timedelta
 from typing import List
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 
-from modules.auth.deps import get_gemini_api_key
+from modules.auth.deps import get_current_user, get_gemini_api_key
 from modules.mail.services import llm as llm_service
 from shared import vectorstore
 from modules.mail.services.email_service import send_email
@@ -103,12 +109,14 @@ async def _redraft_single(api_key: str, app: dict, semaphore: asyncio.Semaphore)
 
 
 @router.post("/reapply/draft", response_model=ReapplyBatchResponse)
-async def reapply_draft(request: ReapplyRequest):
-    """Phase 1: Fetch all applications in a date range and re-draft cover emails.
+async def reapply_draft(request: ReapplyRequest, current_user: dict = Depends(get_current_user)):
+    """Phase 1: Fetch the caller's applications in a date range and re-draft cover emails.
 
     Reads from the 'applications' collection (read-only).
     Processes up to 5 concurrently to respect the 15 RPM LLM limit.
     """
+    user_id = str(current_user["_id"])
+
     # Parse dates
     try:
         start_dt = datetime.strptime(request.start_date, "%Y-%m-%d")
@@ -125,6 +133,7 @@ async def reapply_draft(request: ReapplyRequest):
         start_date=start_dt,
         end_date=end_dt,
         status=request.status_filter or None,
+        user_id=user_id,
     )
 
     if not apps:
@@ -148,6 +157,7 @@ async def reapply_draft(request: ReapplyRequest):
         await mongodb.save_batch(
             batch_id,
             [d.model_dump() for d in drafts],
+            user_id=user_id,
         )
     except Exception as e:
         print(f"Warning: Failed to save reapply batch: {e}")
@@ -161,13 +171,17 @@ async def reapply_draft(request: ReapplyRequest):
 
 
 @router.post("/reapply/confirm", response_model=ReapplyConfirmResponse)
-async def reapply_confirm(request: ReapplyConfirmRequest):
+async def reapply_confirm(
+    request: ReapplyConfirmRequest, current_user: dict = Depends(get_current_user)
+):
     """Phase 2: Send approved re-drafted emails and save to 'reapplications' collection.
 
     Reads the batch from MongoDB, sends each email, stores results in the
     isolated 'reapplications' collection — never writes to 'applications'.
     """
-    batch = await mongodb.get_batch(request.batch_id)
+    user_id = str(current_user["_id"])
+    # Ownership check before any send: another user's batch is a 404 here.
+    batch = await mongodb.get_batch(request.batch_id, user_id=user_id)
     if not batch:
         raise HTTPException(status_code=404, detail=f"Batch {request.batch_id} not found.")
 
@@ -221,7 +235,7 @@ async def reapply_confirm(request: ReapplyConfirmRequest):
                     "new_subject": subject,
                     "new_body": body,
                     "status": "sent",
-                })
+                }, user_id=user_id)
             except Exception as e:
                 print(f"Warning: Failed to save reapplication record: {e}")
 
@@ -241,7 +255,7 @@ async def reapply_confirm(request: ReapplyConfirmRequest):
                     "new_subject": subject,
                     "new_body": body,
                     "status": "failed",
-                })
+                }, user_id=user_id)
             except Exception:
                 pass
             results.append(ReapplySendResult(
@@ -251,7 +265,7 @@ async def reapply_confirm(request: ReapplyConfirmRequest):
             ))
 
     try:
-        await mongodb.update_batch_status(request.batch_id, "reapply_completed")
+        await mongodb.update_batch_status(request.batch_id, "reapply_completed", user_id=user_id)
     except Exception:
         pass
 
