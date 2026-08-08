@@ -10,6 +10,7 @@ from typing import List, Optional
 
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException
 
+from modules.auth.deps import get_gemini_api_key
 from modules.mail.services import llm as llm_service
 from shared import vectorstore
 from modules.mail.services.email_service import send_email
@@ -67,6 +68,7 @@ async def apply_unified(text: Optional[str] = Form(None), files: Optional[List[U
         raise HTTPException(status_code=400, detail="Must provide text or files")
 
     batch_id = str(uuid.uuid4())
+    api_key = get_gemini_api_key()
     all_images = []
     if files:
         all_images = await _process_uploaded_files(files)
@@ -83,7 +85,7 @@ async def apply_unified(text: Optional[str] = Form(None), files: Optional[List[U
             segments = [{"job_index": 0, "page_indices": [0], "text_content": ""}]
         else:
             try:
-                segments = await llm_service.segment_jobs(all_images)
+                segments = await llm_service.segment_jobs(api_key, all_images)
             except Exception as e:
                 print(f"Segmentation failed: {e}")
                 segments = [{"job_index": i, "page_indices": [i], "text_content": ""} for i in range(len(all_images))]
@@ -99,6 +101,7 @@ async def apply_unified(text: Optional[str] = Form(None), files: Optional[List[U
             initial_state = {
                 "images_b64": segment_images,
                 "job_text": job_text,
+                "gemini_api_key": api_key,
                 "job_info": None,
                 "is_duplicate": False,
                 "duplicate_details": None,
@@ -151,7 +154,9 @@ async def apply_regenerate(request: BatchRegenerateRequest):
         profile_context = ""
 
     try:
-        new_drafts = await llm_service.regenerate_batch(drafts_json, request.feedback, profile_context)
+        new_drafts = await llm_service.regenerate_batch(
+            get_gemini_api_key(), drafts_json, request.feedback, profile_context
+        )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Regeneration failed: {e}")
 

@@ -5,8 +5,28 @@ import time
 from collections import deque
 import logging
 from google.api_core.exceptions import ResourceExhausted
+from google.genai.errors import APIError
 
 logger = logging.getLogger(__name__)
+
+
+def _is_quota_error(exc: BaseException) -> bool:
+    """True for a 429 / quota-exhausted response from either Gemini SDK.
+
+    `google-generativeai` surfaced quota exhaustion as google.api_core's
+    ResourceExhausted. `google-genai` (Task 1.3) never raises that type — it
+    raises google.genai.errors.ClientError, a subclass of APIError, carrying
+    the HTTP status in `.code`. Matching on ResourceExhausted alone after the
+    migration would silently drop every 429 into the generic-error branch, so
+    a real quota failure would end up re-raised as a raw SDK error instead of
+    the friendly "temporarily busy" message. Both types are recognized here;
+    the api_core one stays because google-generativeai is still installed for
+    ChromaDB until Phase 1.4.
+    """
+    if isinstance(exc, ResourceExhausted):
+        return True
+    return isinstance(exc, APIError) and getattr(exc, "code", None) == 429
+
 
 class GeminiRateLimiter:
     """Token-bucket rate limiter enforcing MAX_RPM."""
@@ -38,36 +58,32 @@ class GeminiRateLimiter:
 
     async def call_with_rate_limit(self, func, *args, max_retries: int = 3, base_delay: float = 4.0, **kwargs):
         """Execute func with rate-limiting and exponential backoff retry."""
-        import google.api_core.exceptions
-        
         for attempt in range(max_retries):
             # Always acquire a token before generating content
             await self.acquire()
-            
+
             try:
                 # If func is async, await it. Otherwise run in executor to avoid blocking the loop
                 if asyncio.iscoroutinefunction(func):
                     return await func(*args, **kwargs)
                 else:
                     return await asyncio.to_thread(func, *args, **kwargs)
-                    
-            except ResourceExhausted as e:
-                # 429 Quota Exceeded
-                if attempt == max_retries - 1:
-                    logger.error(f"Gemini API rate limit exceeded after {max_retries} attempts.")
-                    raise RuntimeError("AI service is temporarily busy. Please try again in ~30 seconds.") from e
-                
-                delay = base_delay * (2 ** attempt)
-                logger.warning(f"ResourceExhausted (429). Retry {attempt + 1}/{max_retries} after {delay}s...")
-                await asyncio.sleep(delay)
-                
+
             except Exception as e:
+                is_quota = _is_quota_error(e)  # 429 Quota Exceeded
+
                 if attempt == max_retries - 1:
+                    if is_quota:
+                        logger.error(f"Gemini API rate limit exceeded after {max_retries} attempts.")
+                        raise RuntimeError("AI service is temporarily busy. Please try again in ~30 seconds.") from e
                     logger.error(f"Gemini API call failed: {e}")
                     raise e
-                    
+
                 delay = base_delay * (2 ** attempt)
-                logger.warning(f"API Error: {e}. Retry {attempt + 1}/{max_retries} after {delay}s...")
+                if is_quota:
+                    logger.warning(f"ResourceExhausted (429). Retry {attempt + 1}/{max_retries} after {delay}s...")
+                else:
+                    logger.warning(f"API Error: {e}. Retry {attempt + 1}/{max_retries} after {delay}s...")
                 await asyncio.sleep(delay)
 
 # Registry of limiters, keyed by an arbitrary string identifier chosen by the

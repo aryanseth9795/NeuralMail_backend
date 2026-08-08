@@ -8,7 +8,15 @@ langgraph==0.2.60
 langchain-core==0.3.28
 langchain-google-genai==2.0.8
 
-# Google Gemini
+# Google Gemini — the current SDK. Its genai.Client(api_key=...) binds the key
+# to a client object, which is what makes per-user keys safe under asyncio
+# (Task 1.3). shared/llm.py uses only this one.
+google-genai==2.17.0
+
+# Google Gemini — the LEGACY SDK. Deliberately still here: it configures the
+# key in process-global state, so no application code may use it, but ChromaDB's
+# GoogleGenerativeAiEmbeddingFunction (shared/vectorstore.py) imports it
+# internally. Removing it now breaks the whole RAG path. Phase 1.4 drops it.
 google-generativeai==0.8.3
 
 # Vector DB

@@ -12,6 +12,7 @@ from typing import List
 
 from fastapi import APIRouter, HTTPException
 
+from modules.auth.deps import get_gemini_api_key
 from modules.mail.services import llm as llm_service
 from shared import vectorstore
 from modules.mail.services.email_service import send_email
@@ -45,7 +46,7 @@ def _get_attachment_paths() -> dict:
     return result
 
 
-async def _redraft_single(app: dict, semaphore: asyncio.Semaphore) -> ReapplyDraft:
+async def _redraft_single(api_key: str, app: dict, semaphore: asyncio.Semaphore) -> ReapplyDraft:
     """Re-draft a single application using existing profile RAG + LLM generation.
 
     Skips extraction and duplicate check — job info already exists in DB.
@@ -74,7 +75,7 @@ async def _redraft_single(app: dict, semaphore: asyncio.Semaphore) -> ReapplyDra
                 profile_context = ""
 
             # Generate new cover email (1 LLM call)
-            new_email = await llm_service.generate_cover_email(job_info, profile_context)
+            new_email = await llm_service.generate_cover_email(api_key, job_info, profile_context)
 
             return ReapplyDraft(
                 original_app_id=original_app_id,
@@ -135,7 +136,8 @@ async def reapply_draft(request: ReapplyRequest):
 
     # Process all concurrently, capped at 5 via semaphore
     semaphore = asyncio.Semaphore(5)
-    tasks = [_redraft_single(app, semaphore) for app in apps]
+    api_key = get_gemini_api_key()
+    tasks = [_redraft_single(api_key, app, semaphore) for app in apps]
     drafts: List[ReapplyDraft] = await asyncio.gather(*tasks)
 
     batch_id = str(uuid.uuid4())

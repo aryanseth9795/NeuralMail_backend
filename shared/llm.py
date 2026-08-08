@@ -3,16 +3,37 @@
 This module is used by both NeuralMailer and NeuralAgent microservices.
 Service-specific prompt imports are passed in as parameters rather than imported
 here, keeping this module decoupled from service-specific logic.
+
+**Every public function takes the API key explicitly** (Task 1.3). The previous
+implementation called `genai.configure(api_key=...)` from `google-generativeai`,
+which mutates *process-global* SDK state: with per-user keys, user A's request
+would set the global key and user B's already-in-flight request would then bill
+its work to A's key. Under asyncio the two interleave at every `await`. That bug
+is not fixable inside `google-generativeai` — the key is module-level by design —
+so this module now uses `google-genai`, whose `genai.Client(api_key=...)` binds
+the key to a single client object built fresh per call. There is no module-level
+client and no global configuration step anywhere in this file.
+
+Layering: this module is pure infrastructure. It may import `shared.config` and
+`shared.rate_limiter` and nothing from `modules.*`. Resolving *which* key a
+request should use is an application concern and lives in exactly one place
+outside this file (`modules/auth/deps.py:get_gemini_api_key`), which is what lets
+Task 1.5 swap the key source to the authenticated user without touching this
+module.
+
+Note on `google-generativeai`: it is deliberately still a dependency. ChromaDB's
+`GoogleGenerativeAiEmbeddingFunction` (used by `shared/vectorstore.py`) imports
+it internally. Nothing in *this* file uses it any more. Phase 1.4 removes it.
 """
 
 import json
 import re
-import time
 import base64
 import logging
 from typing import List, Optional
 
-import google.generativeai as genai
+from google import genai
+from google.genai import types
 
 from shared.config import get_shared_settings
 from shared.rate_limiter import get_limiter
@@ -20,18 +41,54 @@ from shared.rate_limiter import get_limiter
 logger = logging.getLogger(__name__)
 
 
-def _get_client():
-    """Configure and return Gemini client."""
-    settings = get_shared_settings()
-    genai.configure(api_key=settings.gemini_api_key)
-    return genai
+def _build_client(api_key: str) -> genai.Client:
+    """Build a Gemini client bound to this one call's API key.
+
+    Deliberately *not* cached and deliberately not module-level: the whole point
+    of the migration is that the key travels with the client object rather than
+    living in shared process state, so two concurrent requests with different
+    keys can never see each other's.
+
+    An empty key raises here rather than reaching the API, which would otherwise
+    fail with an opaque 400 from the provider several frames later.
+    """
+    if not api_key:
+        raise ValueError(
+            "A Gemini API key is required. None was supplied to shared.llm — "
+            "see modules/auth/deps.py:get_gemini_api_key for where it is resolved."
+        )
+    return genai.Client(api_key=api_key)
+
 
 def _get_limiter_instance():
-    """Get initialized rate limiter."""
+    """Get the rate limiter for the identity making this call.
+
+    "global" is a placeholder bucket key: Task 1.5 puts the routers behind
+    `get_current_user`, and at that point this becomes the calling user's id so
+    each user gets their own token bucket instead of every user sharing one.
+    The bucket key must stay a non-secret identifier — never the API key itself
+    (see the note on `_limiters` in shared/rate_limiter.py).
+    """
     settings = get_shared_settings()
-    # "global" is a placeholder key until Phase 1.3 introduces per-user API
-    # keys/quotas, at which point this becomes the user's id.
     return get_limiter("global", settings.max_rpm)
+
+
+def _response_text(response) -> str:
+    """Pull the text off a GenerateContentResponse.
+
+    `google-generativeai`'s `.text` raised when a response carried no usable
+    text (safety block, empty candidate list). `google-genai`'s `.text` is a
+    property that simply returns `None` in that case, which would otherwise
+    surface downstream as an unrelated `AttributeError: 'NoneType' has no
+    attribute 'strip'` inside the JSON parser. Restore the "raises on no text"
+    behaviour with a message that says what actually happened.
+    """
+    text = response.text
+    if text is None:
+        raise RuntimeError(
+            f"Gemini returned no text. finish/blocked details: {response.prompt_feedback!r}"
+        )
+    return text
 
 
 def _parse_json_response(text: str) -> dict:
@@ -67,9 +124,9 @@ def _parse_json_response(text: str) -> dict:
         raise e
 
 
-async def segment_jobs(images_b64: List[str], segmentation_prompt: str) -> List[dict]:
+async def segment_jobs(api_key: str, images_b64: List[str], segmentation_prompt: str) -> List[dict]:
     """Identify and segment individual job postings from multiple images/pages."""
-    _get_client()
+    client = _build_client(api_key)
     limiter = _get_limiter_instance()
     settings = get_shared_settings()
 
@@ -77,20 +134,18 @@ async def segment_jobs(images_b64: List[str], segmentation_prompt: str) -> List[
     for i, img_b64 in enumerate(images_b64):
         img_data = base64.b64decode(img_b64)
         parts.append(f"\n--- Page/Image {i} ---\n")
-        parts.append({"mime_type": "image/png", "data": img_data})
-
-    model = genai.GenerativeModel(settings.gemini_vision_model)
+        parts.append(types.Part.from_bytes(data=img_data, mime_type="image/png"))
 
     async def _call():
-        # Call generate_content asynchronously
-        response = await model.generate_content_async(
-            parts,
-            generation_config=genai.GenerationConfig(
+        response = await client.aio.models.generate_content(
+            model=settings.gemini_vision_model,
+            contents=parts,
+            config=types.GenerateContentConfig(
                 response_mime_type="application/json",
                 temperature=0.1,
             ),
         )
-        return _parse_json_response(response.text)
+        return _parse_json_response(_response_text(response))
 
     result = await limiter.call_with_rate_limit(_call)
 
@@ -101,9 +156,11 @@ async def segment_jobs(images_b64: List[str], segmentation_prompt: str) -> List[
     return [result]
 
 
-async def extract_job_unified(text: Optional[str], images_b64: List[str], extraction_prompt: str) -> dict:
+async def extract_job_unified(
+    api_key: str, text: Optional[str], images_b64: List[str], extraction_prompt: str
+) -> dict:
     """Extract structured job info from text and/or screenshots."""
-    _get_client()
+    client = _build_client(api_key)
     limiter = _get_limiter_instance()
     settings = get_shared_settings()
 
@@ -112,81 +169,92 @@ async def extract_job_unified(text: Optional[str], images_b64: List[str], extrac
         parts.append(f"\nUser provided text/description:\n{text}\n")
     for img_b64 in images_b64:
         img_data = base64.b64decode(img_b64)
-        parts.append({"mime_type": "image/png", "data": img_data})
-
-    model = genai.GenerativeModel(settings.gemini_vision_model)
+        parts.append(types.Part.from_bytes(data=img_data, mime_type="image/png"))
 
     async def _call():
-        response = await model.generate_content_async(
-            parts,
-            generation_config=genai.GenerationConfig(
+        response = await client.aio.models.generate_content(
+            model=settings.gemini_vision_model,
+            contents=parts,
+            config=types.GenerateContentConfig(
                 response_mime_type="application/json",
                 temperature=0.1,
             ),
         )
-        return _parse_json_response(response.text)
+        return _parse_json_response(_response_text(response))
 
     return await limiter.call_with_rate_limit(_call)
 
 
-async def generate_text(prompt: str, temperature: float = 0.4) -> dict:
+async def generate_text(api_key: str, prompt: str, temperature: float = 0.4) -> dict:
     """Generate structured JSON output from a text prompt."""
-    _get_client()
+    client = _build_client(api_key)
     limiter = _get_limiter_instance()
     settings = get_shared_settings()
-    model = genai.GenerativeModel(settings.gemini_text_model)
 
     async def _call():
-        response = await model.generate_content_async(
-            prompt,
-            generation_config=genai.GenerationConfig(
+        response = await client.aio.models.generate_content(
+            model=settings.gemini_text_model,
+            contents=prompt,
+            config=types.GenerateContentConfig(
                 response_mime_type="application/json",
                 temperature=temperature,
             ),
         )
-        return _parse_json_response(response.text)
+        return _parse_json_response(_response_text(response))
 
     return await limiter.call_with_rate_limit(_call)
 
 
-async def generate_text_safe(prompt: str, temperature: float = 0.4, fallback: dict = None) -> dict:
+async def generate_text_safe(
+    api_key: str, prompt: str, temperature: float = 0.4, fallback: dict = None
+) -> dict:
     """Generate JSON with a fallback on failure — never raises."""
     try:
-        return await generate_text(prompt, temperature)
+        return await generate_text(api_key, prompt, temperature)
     except Exception as e:
         logger.warning(f"LLM generation failed: {e}")
         return fallback or {}
 
 
-async def embed_text(text: str) -> List[float]:
+async def embed_text(api_key: str, text: str) -> List[float]:
     """Generate text embedding using Gemini embedding model."""
-    _get_client()
+    client = _build_client(api_key)
     limiter = _get_limiter_instance()
     settings = get_shared_settings()
 
     async def _call():
-        result = await genai.embed_content_async(
+        # `settings.gemini_embedding_model` carries a "models/" prefix.
+        # google-genai normalizes model names itself (google/genai/_transformers.py
+        # :t_model prepends "models/" only when absent), so both the prefixed and
+        # bare forms work — verified against the live API. No normalization needed.
+        #
+        # task_type: google-generativeai lower-cased the string and mapped it to
+        # an enum, so "retrieval_document" went over the wire as
+        # RETRIEVAL_DOCUMENT. google-genai passes the string through untouched,
+        # so the upper-case spelling here is what preserves the old request.
+        result = await client.aio.models.embed_content(
             model=settings.gemini_embedding_model,
-            content=text,
-            task_type="retrieval_document",
+            contents=text,
+            config=types.EmbedContentConfig(task_type="RETRIEVAL_DOCUMENT"),
         )
-        return result["embedding"]
+        return result.embeddings[0].values
 
     return await limiter.call_with_rate_limit(_call)
 
 
-async def embed_texts(texts: List[str]) -> List[List[float]]:
+async def embed_texts(api_key: str, texts: List[str]) -> List[List[float]]:
     """Generate embeddings for multiple texts (batch)."""
-    _get_client()
+    client = _build_client(api_key)
     limiter = _get_limiter_instance()
     settings = get_shared_settings()
 
     async def _call():
-        result = await genai.embed_content_async(
+        # See embed_text() for the model-prefix and task_type notes.
+        result = await client.aio.models.embed_content(
             model=settings.gemini_embedding_model,
-            content=texts,
-            task_type="retrieval_document",
+            contents=texts,
+            config=types.EmbedContentConfig(task_type="RETRIEVAL_DOCUMENT"),
         )
-        return result["embedding"]
+        return [embedding.values for embedding in result.embeddings]
 
     return await limiter.call_with_rate_limit(_call)

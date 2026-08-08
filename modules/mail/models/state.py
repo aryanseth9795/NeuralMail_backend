@@ -9,6 +9,12 @@ class DraftState(TypedDict):
     # Input
     images_b64: List[str]
     job_text: Optional[str]
+    # The Gemini key every LLM node in this graph runs on. Carried in state
+    # rather than read from settings inside the nodes so that one graph run is
+    # pinned to one key: Task 1.5 makes this the calling user's own key, and
+    # concurrent runs for different users must never share it (Task 1.3).
+    # Populated where the graph is invoked (modules/mail/routers/apply.py).
+    gemini_api_key: str
 
     # After extraction
     job_info: Optional[dict]

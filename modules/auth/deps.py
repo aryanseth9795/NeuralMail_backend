@@ -1,5 +1,8 @@
 """FastAPI dependency for resolving the current user from a bearer access
-token. Not wired into any existing router yet — that's Task 1.5."""
+token. Not wired into any existing router yet — that's Task 1.5.
+
+Also home to `get_gemini_api_key()`, the single place the application decides
+*which* Gemini key an LLM call runs on — see its docstring."""
 
 from typing import Optional
 
@@ -7,6 +10,7 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from modules.auth import service, store
+from shared.config import get_shared_settings
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -43,3 +47,24 @@ async def get_current_user(
         raise _unauthorized()
 
     return user
+
+
+def get_gemini_api_key() -> str:
+    """Resolve the Gemini API key an LLM call should run on.
+
+    # TEMPORARY BRIDGE (Task 1.3 -> Task 1.5)
+    # Until routers are behind get_current_user, there is no request user, so we fall
+    # back to the process-wide key from settings. Task 1.5 replaces this with the
+    # calling user's decrypted key. This is the ONLY place that decision is made.
+
+    Task 1.5's replacement is mechanical: give this function a
+    `user: dict = Depends(get_current_user)` parameter and return
+    `keys_service.get_user_key(user, "gemini_api_key")` (mapping KeyNotConfigured
+    and KeyUndecryptable to 4xx). Nothing below this line in the call chain —
+    `shared/llm.py` least of all — needs to change, because every LLM function
+    already takes the key as an explicit argument.
+
+    It lives here, rather than in `shared/`, precisely so that swap does not
+    force `shared/` to import from `modules/`.
+    """
+    return get_shared_settings().gemini_api_key

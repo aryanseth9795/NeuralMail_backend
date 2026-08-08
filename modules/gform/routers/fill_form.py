@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field
 from typing import List, Optional
 
 from shared import vectorstore, mongodb
+from modules.auth.deps import get_gemini_api_key
 from modules.gform.utils import agent_parser
 
 router = APIRouter(tags=["Forms"])
@@ -44,6 +45,7 @@ class FillFormResponse(BaseModel):
 async def fill_form(payload: FillFormRequest):
     """Generate answers for scraped form questions and persist session to DB."""
     session_id = str(uuid.uuid4())
+    api_key = get_gemini_api_key()
     answers = []
 
     # Build a text blob from all questions for metadata extraction
@@ -58,7 +60,7 @@ async def fill_form(payload: FillFormRequest):
         metadata_input += f"Form Title: {payload.form_title}\n\n"
     metadata_input += questions_text
 
-    metadata = await agent_parser.extract_form_metadata(metadata_input[:3000])
+    metadata = await agent_parser.extract_form_metadata(api_key, metadata_input[:3000])
     company = metadata.get("company", "Unknown")
     role = metadata.get("role", "Unknown")
 
@@ -69,6 +71,7 @@ async def fill_form(payload: FillFormRequest):
 
     # Call the batch API
     batch_results = await agent_parser.generate_batch_field_answers(
+        api_key,
         company=company,
         role=role,
         questions=payload.questions,

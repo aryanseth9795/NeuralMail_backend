@@ -1,4 +1,9 @@
-"""Agent Parser for LLM interactions in NeuralAgent."""
+"""Agent Parser for LLM interactions in NeuralAgent.
+
+Every function takes `api_key` as its first argument and passes it straight
+through to `shared.llm` (Task 1.3). This module holds no key state of its own;
+callers get the key from `modules.auth.deps.get_gemini_api_key()`.
+"""
 
 import json
 from typing import List, Dict, Any
@@ -12,17 +17,18 @@ from modules.gform.utils.prompts import (
 )
 
 
-async def extract_form_metadata(form_text: str) -> dict:
+async def extract_form_metadata(api_key: str, form_text: str) -> dict:
     """Extract company and role from form text/intro using Gemini."""
     prompt = FORM_METADATA_PROMPT.format(form_text=form_text)
     return await shared_llm.generate_text_safe(
+        api_key,
         prompt,
         temperature=0.1,
         fallback={"company": "Unknown", "role": "Unknown"}
     )
 
 
-async def classify_question(question: str, options: list, q_type: str) -> str:
+async def classify_question(api_key: str, question: str, options: list, q_type: str) -> str:
     """Categorize a question to determine retrieval strategy."""
     prompt = QUESTION_CLASSIFY_PROMPT.format(
         question=question,
@@ -30,6 +36,7 @@ async def classify_question(question: str, options: list, q_type: str) -> str:
         q_type=q_type
     )
     result = await shared_llm.generate_text_safe(
+        api_key,
         prompt,
         temperature=0.0,
         fallback={"category": "UNKNOWN"}
@@ -38,6 +45,7 @@ async def classify_question(question: str, options: list, q_type: str) -> str:
 
 
 async def generate_field_answer(
+    api_key: str,
     company: str,
     role: str,
     question: str,
@@ -61,6 +69,7 @@ async def generate_field_answer(
         user_instructions=user_instructions or "None"
     )
     return await shared_llm.generate_text_safe(
+        api_key,
         prompt,
         temperature=0.2,
         fallback={"answer": "", "confidence": 0.0, "reasoning": "Failed LLM gen"}
@@ -68,6 +77,7 @@ async def generate_field_answer(
 
 
 async def generate_batch_field_answers(
+    api_key: str,
     company: str,
     role: str,
     questions: list,
@@ -99,6 +109,7 @@ async def generate_batch_field_answers(
     )
     
     result = await shared_llm.generate_text_safe(
+        api_key,
         prompt,
         temperature=0.2,
         fallback=[]

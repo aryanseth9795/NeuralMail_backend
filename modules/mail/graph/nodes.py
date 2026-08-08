@@ -9,7 +9,9 @@ async def extract_job_info(state: DraftState) -> dict:
     """Node 1: Extract structured job info from screenshot or text using Gemini."""
     try:
         job_info = await llm_service.extract_job_unified(
-            state.get("job_text"), state.get("images_b64", [])
+            state.get("gemini_api_key", ""),
+            state.get("job_text"),
+            state.get("images_b64", []),
         )
         return {"job_info": job_info, "error": None}
     except Exception as e:
@@ -34,6 +36,7 @@ async def check_duplicate(state: DraftState) -> dict:
 
         if duplicate:
             llm_eval = await llm_service.evaluate_duplicate(
+                state.get("gemini_api_key", ""),
                 new_job=job_info,
                 existing_job={
                     "matched_text": duplicate["matched_job"],
@@ -83,7 +86,9 @@ async def generate_cover_email(state: DraftState) -> dict:
     try:
         job_info = state["job_info"]
         profile_context = state.get("profile_context", "")
-        email = await llm_service.generate_cover_email(job_info, profile_context)
+        email = await llm_service.generate_cover_email(
+            state.get("gemini_api_key", ""), job_info, profile_context
+        )
         return {"cover_email": email, "draft_status": "drafted"}
     except Exception as e:
         return {
