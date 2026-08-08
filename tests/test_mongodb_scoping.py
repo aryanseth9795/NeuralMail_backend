@@ -1,4 +1,4 @@
-"""The invariant Tasks 1.5a and 1.5b exist to protect: every query
+"""The invariant Tasks 1.5a, 1.5b and 1.5c exist to protect: every query
 shared/mongodb.py issues is scoped to exactly one user.
 
 This is written as a *systematic sweep* rather than one test per function, on
@@ -21,11 +21,19 @@ module's data-access functions are discovered by reflection, and:
 Together those three mean a newly added unscoped function fails the suite
 three different ways, and the only way to make it pass is to scope it.
 
+All of which is worth exactly as much as the module's monopoly on data
+access. It only sweeps `shared/mongodb.py`, so a collection queried from
+somewhere else is simply invisible to it — which is what `scraped_jobs` was
+until Task 1.5c moved it in here from two private `_get_collection()` helpers
+under `modules/job_scraping/`. If a future collection grows its own back
+door, these tests will stay green while saying nothing.
+
 No MongoDB and no network: tests/fake_mongo.py stands in for the database,
 installed by monkeypatching the `shared.mongodb.get_db` module attribute —
 the same technique tests/test_auth_router.py uses for modules.auth.store.
 """
 
+import copy
 import inspect
 from datetime import datetime, timedelta, timezone
 
@@ -46,6 +54,10 @@ OTHER_USER_ID = "6a76db085601ae5c18e7143e"
 APP_ID = "6a76db085601ae5c18e71440"
 BATCH_ID = "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9"
 PREVIEW_ID = "b1c2d3e4-f5a6-7081-9203-a4b5c6d7e8fa"
+# md5 of a public job URL — the shape dedup.generate_job_hash produces, and
+# the most exposed client-supplied identifier in the codebase: an attacker can
+# compute it from the posting rather than having to obtain it.
+JOB_HASH = "9f2c8a1d4b6e7031f5a9c2d8e4b70316"
 
 RANGE_START = datetime(2026, 1, 1, tzinfo=timezone.utc)
 RANGE_END = RANGE_START + timedelta(days=30)
@@ -93,6 +105,11 @@ CALL_TABLE: dict[str, dict] = {
     # form_sessions
     "save_form_session": {"preview_id": PREVIEW_ID, "data": {"form_url": "https://forms.example.com/x"}},
     "list_form_sessions": {},
+    # scraped_jobs
+    "scraped_job_exists": {"job_hash": JOB_HASH},
+    "save_scraped_jobs": {"jobs": [{"job_hash": JOB_HASH, "company_name": "Acme"}]},
+    "get_scraped_jobs": {},
+    "delete_scraped_job": {"job_hash": JOB_HASH},
 }
 
 # Extra argument combinations for the functions with optional filters. These
@@ -111,7 +128,40 @@ FILTER_VARIANTS: list[tuple[str, dict]] = [
         {"start_date": RANGE_START, "end_date": RANGE_END, "status": "applied"},
     ),
     ("list_form_sessions", {"skip": 5, "limit": 2}),
+    ("get_scraped_jobs", {"role": "python developer"}),
+    ("get_scraped_jobs", {"skip": 10, "limit": 5}),
+    ("get_scraped_jobs", {"role": "python developer", "skip": 10, "limit": 5}),
 ]
+
+# Call arguments whose *caller-supplied payload* carries someone else's
+# user_id, one per write function in the module. Used twice below: to prove
+# the argument beats the payload, and to prove the writer does not edit the
+# caller's dicts. Kept separate from CALL_TABLE because these are not a second
+# inventory — test_every_write_function_is_poison_tested discovers the real
+# list of writers by running CALL_TABLE and asserts this table matches it, so
+# a new writer cannot be added without landing here too.
+POISONED_WRITES: dict[str, dict] = {
+    "save_batch": {
+        # save_batch builds its own document rather than splatting a caller
+        # dict, so the poison has to go where a caller dict actually reaches
+        # it: inside `drafts`. The assertion is that nothing is ever lifted
+        # out of there into the owner slot.
+        "batch_id": BATCH_ID,
+        "drafts": [{"draft_id": "d1", "user_id": OTHER_USER_ID}],
+    },
+    "save_application": {"record": {"user_id": OTHER_USER_ID, "company_name": "Acme"}},
+    "save_reapplication": {"record": {"user_id": OTHER_USER_ID, "company_name": "Acme"}},
+    "save_form_session": {
+        "preview_id": PREVIEW_ID,
+        "data": {"user_id": OTHER_USER_ID, "form_url": "https://forms.example.com/x"},
+    },
+    "save_scraped_jobs": {
+        "jobs": [
+            {"user_id": OTHER_USER_ID, "job_hash": JOB_HASH, "company_name": "Acme"},
+            {"user_id": OTHER_USER_ID, "job_hash": "0" * 32, "company_name": "Globex"},
+        ]
+    },
+}
 
 
 def _is_async_callable(obj) -> bool:
@@ -280,29 +330,77 @@ async def test_optional_filters_never_drop_the_scope(monkeypatch, name, kwargs):
 # ── 4. The owner comes from the token, never from the payload ──
 
 
-@pytest.mark.parametrize("name", ["save_application", "save_reapplication"])
-async def test_writes_take_user_id_from_the_argument_not_the_record(monkeypatch, name):
-    """Both writers accept a caller-built `record` dict. If a `user_id` in
-    that dict could win, any request body field that reaches the record would
-    become a way to write rows into someone else's account."""
+async def test_every_write_function_is_poison_tested(monkeypatch):
+    """Keeps POISONED_WRITES honest by *discovery*, not by hand.
+
+    The predecessor of this test named two functions in a parametrize list and
+    called them with a single positional `record`. That shape is why
+    save_form_session — whose payload is a second argument, `data` — was
+    skipped when Task 1.5b added it, leaving the invariant implemented but
+    unpinned for a whole function. A hand-maintained list of writers fails
+    silently in exactly that way: nothing goes red, the coverage just quietly
+    stops growing.
+
+    So the list is derived instead. Every CALL_TABLE entry is run against the
+    recording fake and anything that inserts a document is, by definition, a
+    write function and must appear in POISONED_WRITES below.
+    """
+    writers = set()
+    for name, kwargs in CALL_TABLE.items():
+        db = await _call_and_collect(monkeypatch, name, kwargs)
+        if any(operation.document is not None for operation in db.operations):
+            writers.add(name)
+
+    assert writers == set(POISONED_WRITES), (
+        f"writers discovered by running CALL_TABLE: {sorted(writers)}; "
+        f"writers covered by POISONED_WRITES: {sorted(POISONED_WRITES)}. "
+        "Every function that inserts a document must be poison-tested — add it "
+        "to POISONED_WRITES with a payload carrying OTHER_USER_ID."
+    )
+
+
+@pytest.mark.parametrize("name", sorted(POISONED_WRITES))
+async def test_writes_take_user_id_from_the_argument_not_the_payload(monkeypatch, name):
+    """The invariant the whole phase rests on: a `user_id` sitting in a
+    caller-supplied payload must never beat the `user_id` argument.
+
+    If it could, any request field that reaches a stored record — a scraped
+    row, a form answer, an application draft — becomes a way to write into
+    somebody else's account. Every document the call inserts is checked, not
+    just the first, so a batch insert cannot smuggle an unowned row in behind
+    a correctly-owned one.
+    """
     db = install_fake_db(monkeypatch)
 
-    await getattr(mongodb, name)({"user_id": OTHER_USER_ID, "company_name": "Acme"}, user_id=USER_ID)
+    # Deep-copied because the next test proves writers *don't* mutate their
+    # arguments — and a writer that does must not be able to corrupt the
+    # shared table on its way to failing that one.
+    await getattr(mongodb, name)(**copy.deepcopy(POISONED_WRITES[name]), user_id=USER_ID)
 
-    inserts = [op for op in db.operations if op.kind == "insert_one"]
-    assert len(inserts) == 1
-    assert inserts[0].document["user_id"] == USER_ID
+    inserts = [op for op in db.operations if op.document is not None]
+    assert inserts, f"{name} inserted nothing — POISONED_WRITES[{name!r}] is not exercising it"
+    for insert in inserts:
+        assert insert.document["user_id"] == USER_ID, (
+            f"{name} let a user_id from its payload win over the argument "
+            f"(document: {insert.document!r})"
+        )
 
 
-async def test_save_application_does_not_mutate_the_callers_record(monkeypatch):
-    """The routers pass a dict they build inline today, but a writer that
-    edits its argument is a trap for the first caller that reuses one."""
+@pytest.mark.parametrize("name", sorted(POISONED_WRITES))
+async def test_writes_do_not_mutate_the_callers_payload(monkeypatch, name):
+    """A writer that edits its argument is a trap for the first caller that
+    reuses one — and for save_scraped_jobs it is a live bug rather than a
+    hypothetical: Motor's insert_many writes `_id: ObjectId` into every dict
+    it is handed, and scrape_for_roles returns those same dicts in the HTTP
+    response, where an ObjectId has no JSON encoder. tests/fake_mongo.py
+    reproduces that in-place injection on purpose, so this assertion has
+    something real to catch."""
     install_fake_db(monkeypatch)
-    record = {"company_name": "Acme"}
+    payload = copy.deepcopy(POISONED_WRITES[name])
 
-    await mongodb.save_application(record, user_id=USER_ID)
+    await getattr(mongodb, name)(**payload, user_id=USER_ID)
 
-    assert record == {"company_name": "Acme"}
+    assert payload == POISONED_WRITES[name], f"{name} modified the arguments it was given"
 
 
 # ── 5. The by-id lookups: another user's row is simply not there ──
@@ -317,6 +415,13 @@ async def test_save_application_does_not_mutate_the_callers_record(monkeypatch):
         ("delete_application", {"app_id": APP_ID}),
         ("update_batch_status", {"batch_id": BATCH_ID, "status": "completed"}),
         ("update_batch_drafts", {"batch_id": BATCH_ID, "drafts": []}),
+        # job_hash is not merely leakable like the two ids above — it is md5
+        # of a public job URL, so an attacker computes it rather than
+        # obtaining it. `scraped_job_exists` returning True across users would
+        # be the suppression bug; `delete_scraped_job` returning True would be
+        # destruction of someone else's row.
+        ("scraped_job_exists", {"job_hash": JOB_HASH}),
+        ("delete_scraped_job", {"job_hash": JOB_HASH}),
     ],
 )
 async def test_lookups_by_client_supplied_id_miss_another_users_row(monkeypatch, name, kwargs):
@@ -330,6 +435,9 @@ async def test_lookups_by_client_supplied_id_miss_another_users_row(monkeypatch,
     )
     db.batches.documents.append(
         {"_id": BATCH_ID, "user_id": OTHER_USER_ID, "drafts": [{"draft_id": "d1"}]}
+    )
+    db.scraped_jobs.documents.append(
+        {"_id": mongodb.ObjectId(), "user_id": OTHER_USER_ID, "job_hash": JOB_HASH}
     )
 
     result = await getattr(mongodb, name)(**kwargs, user_id=USER_ID)
@@ -345,12 +453,16 @@ async def test_update_and_delete_leave_another_users_row_untouched(monkeypatch):
         "status": "applied",
     }
     db.applications.documents.append(victim)
+    listing = {"_id": mongodb.ObjectId(), "user_id": OTHER_USER_ID, "job_hash": JOB_HASH}
+    db.scraped_jobs.documents.append(listing)
 
     await mongodb.update_application_status(APP_ID, "rejected", user_id=USER_ID)
     await mongodb.delete_application(APP_ID, user_id=USER_ID)
+    await mongodb.delete_scraped_job(JOB_HASH, user_id=USER_ID)
 
     assert db.applications.documents == [victim]
     assert victim["status"] == "applied"
+    assert db.scraped_jobs.documents == [listing]
 
 
 async def test_a_users_own_row_is_still_reachable(monkeypatch):
@@ -362,11 +474,19 @@ async def test_a_users_own_row_is_still_reachable(monkeypatch):
         {"_id": mongodb.ObjectId(APP_ID), "user_id": USER_ID, "status": "applied"}
     )
     db.batches.documents.append({"_id": BATCH_ID, "user_id": USER_ID, "drafts": []})
+    db.scraped_jobs.documents.append(
+        {"_id": mongodb.ObjectId(), "user_id": USER_ID, "job_hash": JOB_HASH}
+    )
 
     assert await mongodb.get_application(APP_ID, user_id=USER_ID) is not None
     assert await mongodb.get_batch(BATCH_ID, user_id=USER_ID) is not None
     assert await mongodb.update_application_status(APP_ID, "rejected", user_id=USER_ID) is True
     assert await mongodb.delete_application(APP_ID, user_id=USER_ID) is True
+    # Dedup must still recognise the caller's *own* prior scrape: scoping that
+    # made every lookup miss would pass every isolation assertion above while
+    # quietly turning deduplication off.
+    assert await mongodb.scraped_job_exists(JOB_HASH, user_id=USER_ID) is True
+    assert await mongodb.delete_scraped_job(JOB_HASH, user_id=USER_ID) is True
 
 
 class _FrozenClock:

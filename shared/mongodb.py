@@ -2,13 +2,13 @@
 
 Used by both NeuralMailer and NeuralAgent microservices.
 
-## User scoping (Tasks 1.5a, 1.5b)
+## User scoping (Tasks 1.5a, 1.5b, 1.5c)
 
-Every query against `batches`, `applications`, `reapplications` and (as of
-Task 1.5b) `form_sessions` is scoped to exactly one user. Three rules hold for
-all of them, and any function added to those collections later must hold them
-too — tests/test_mongodb_scoping.py enforces this by reflection, so a new
-unscoped function fails the suite rather than shipping:
+Every query against `batches`, `applications`, `reapplications`, `form_sessions`
+(Task 1.5b) and `scraped_jobs` (Task 1.5c) is scoped to exactly one user. Three
+rules hold for all of them, and any function added to those collections later
+must hold them too — tests/test_mongodb_scoping.py enforces this by reflection,
+so a new unscoped function fails the suite rather than shipping:
 
 1. **`user_id` is a required, keyword-only argument.** Keyword-only on
    purpose: it is never interchangeable with a client-supplied identifier
@@ -30,6 +30,16 @@ unscoped function fails the suite rather than shipping:
    ids these functions take are enumerable in practice (a Mongo ObjectId's
    5-byte random component is fixed per process and its 3-byte counter is
    sequential), so "the id is hard to guess" was never the control here.
+
+`scraped_jobs` was reached through *two* private `_get_collection()` helpers
+outside this module until Task 1.5c — one in
+`modules/job_scraping/services/dedup.py`, one in
+`modules/job_scraping/routers/scrape.py`. That was a second door: the sweep in
+tests/test_mongodb_scoping.py discovers functions by reflection over *this*
+module, so nothing it did could ever have noticed an unscoped `scraped_jobs`
+query living somewhere else. The access moved here so the guardrail covers the
+collection; `dedup.generate_job_hash` stayed where it was, because it is pure
+and touches no database.
 
 `form_applications` and the preview/edit functions on `form_sessions`
 (`get_form_session`, `update_form_session`, `delete_form_session`,
@@ -103,6 +113,20 @@ async def ensure_indexes() -> None:
     (Task 1.5b) filters on `user_id` and sorts on `created_at` descending, so
     `(user_id, created_at desc)` covers it exactly.
 
+    `scraped_jobs` (Task 1.5c) gets two, one per query shape actually issued:
+
+      * `(user_id, job_hash)` — the dedup lookup (`scraped_job_exists`) and the
+        ownership-scoped `delete_scraped_job`, both of which are exactly this
+        two-field equality match. Deliberately **not** unique: uniqueness would
+        turn an unexpected duplicate into a partially-applied `insert_many`
+        rather than a harmless extra row, and dedup already prevents the case.
+      * `(user_id, scraped_at desc)` — get_scraped_jobs' sort, checked against
+        the query rather than assumed. `scraped_at` is stored as an ISO-8601
+        UTC *string* (dedup.py stamps `.isoformat()`), which sorts
+        lexicographically in chronological order; the index works on it
+        unchanged, and changing the stored type would change the response
+        contract Task 1.6 builds against.
+
     `batches` needs neither: it is keyed by a client-supplied `_id` that
     already has Mongo's unique index, and `user_id` there is a single-document
     equality check on top of that lookup. `reapplications` is write-only.
@@ -123,6 +147,8 @@ async def ensure_indexes() -> None:
                 db.applications.create_index([("user_id", 1), ("applied_at", -1)]),
                 db.applications.create_index([("user_id", 1), ("status", 1)]),
                 db.form_sessions.create_index([("user_id", 1), ("created_at", -1)]),
+                db.scraped_jobs.create_index([("user_id", 1), ("job_hash", 1)]),
+                db.scraped_jobs.create_index([("user_id", 1), ("scraped_at", -1)]),
                 return_exceptions=True,
             ),
             timeout=_INDEX_CREATION_TIMEOUT_SECONDS,
@@ -426,3 +452,120 @@ async def save_reapplication(record: dict, *, user_id: str) -> str:
 # scoping unreachable code just creates the illusion that it was reviewed.
 # Whoever builds the re-application history endpoint should write them
 # against the user_id convention documented at the top of this module.
+
+
+# ── Job Scraping: scraped job listings ──
+#
+# Moved here from modules/job_scraping/ by Task 1.5c. See the module docstring:
+# living outside this file put the collection outside the reflection-driven
+# sweep in tests/test_mongodb_scoping.py, which is the only thing that makes
+# "every query is scoped" hold for functions nobody has written yet.
+#
+# `scraped_jobs` is **per-user**: each user gets their own listings and their
+# own dedup. The trade that buys is duplication — the same listing is stored
+# once per interested user — and it was chosen deliberately over a shared
+# catalog, because a shared one makes one user's scrape suppress the listing
+# for everyone else (see scraped_job_exists).
+
+async def scraped_job_exists(job_hash: str, *, user_id: str) -> bool:
+    """Has *this user* already got this listing?
+
+    The `user_id` in this filter is not a confidentiality control — it is a
+    correctness one, and the failure it prevents is the opposite of a leak.
+    Unscoped (`{"job_hash": job_hash}`, as this lookup read until Task 1.5c),
+    the first user to scrape a role writes rows that make the same listing
+    look like a duplicate to *every other* user, who then never receives it.
+    Nothing errors, nothing leaks, and the missing job is invisible: the
+    caller's own results simply come back short. Cross-tenant suppression is
+    a quieter bug than cross-tenant disclosure, which is exactly why it needs
+    a test of its own (tests/test_scraper_isolation.py).
+
+    `job_hash` stays content-based and user-independent (see
+    dedup.generate_job_hash): the hash identifies *the job*, and the scoping
+    happens in this lookup. Folding `user_id` into the hash input would make
+    the same job hash differently per user, break the stable identifier the
+    API already returns in plaintext, and foreclose a shared catalog later.
+    """
+    db = get_db()
+    doc = await db.scraped_jobs.find_one({"user_id": user_id, "job_hash": job_hash})
+    return doc is not None
+
+
+async def save_scraped_jobs(jobs: List[dict], *, user_id: str) -> int:
+    """Store freshly scraped listings against the caller. Returns the count
+    inserted; a storage failure is logged and reported as 0 rather than
+    failing the whole scrape, which is the behaviour this replaces.
+
+    Inserts **copies**, with `user_id` applied after the caller's fields. Two
+    separate reasons, both load-bearing:
+
+    1. Same ordering rule as save_application — the owner comes from the token
+       and cannot be overridden by anything that rode in on a scraped row.
+    2. Motor's `insert_many` injects `_id: ObjectId` into each supplied dict
+       *in place*, and these very dicts are handed back to the caller
+       (scrape_for_roles returns them in the HTTP response), where an ObjectId
+       has no JSON encoder.
+    """
+    if not jobs:
+        return 0
+
+    db = get_db()
+    docs = [{**job, "user_id": user_id} for job in jobs]
+    try:
+        result = await db.scraped_jobs.insert_many(docs, ordered=False)
+        return len(result.inserted_ids)
+    except Exception as e:
+        logger.error("Failed to save scraped jobs: %s", e, exc_info=True)
+        return 0
+
+
+async def get_scraped_jobs(
+    role: Optional[str] = None,
+    skip: int = 0,
+    limit: int = 20,
+    *,
+    user_id: str,
+) -> dict:
+    """List the caller's scraped listings, most recent first.
+
+    `role` filters on `search_role` — the role the caller searched for, not a
+    field of the job — and is a sibling key, so Mongo ANDs it with `user_id`:
+    it can narrow which of *your* listings match, never whose.
+    """
+    db = get_db()
+    query: dict = {"user_id": user_id}
+    if role:
+        query["search_role"] = role
+
+    total = await db.scraped_jobs.count_documents(query)
+    cursor = db.scraped_jobs.find(query).sort("scraped_at", -1).skip(skip).limit(limit)
+
+    jobs = []
+    async for doc in cursor:
+        doc["_id"] = str(doc["_id"])
+        # Dropped for the same reason get_applications drops it: rows now
+        # carry a stored user_id, and returning raw documents would add a new
+        # field to a response contract Task 1.6 builds against.
+        doc.pop("user_id", None)
+        jobs.append(doc)
+
+    return {"total": total, "jobs": jobs}
+
+
+async def delete_scraped_job(job_hash: str, *, user_id: str) -> bool:
+    """False (→ 404 at the route) when the hash is not this caller's.
+
+    `job_hash` is the most exposed identifier in the codebase: md5 of a
+    *public* job URL (dedup.generate_job_hash), so anyone who can see the
+    posting can compute it without needing a leak at all — and the API returns
+    it in plaintext besides. The ObjectId and UUID4 ids elsewhere at least
+    require a leak to abuse; this one does not.
+
+    So ownership is in the filter, not a comparison afterwards: a hash the
+    caller does not own matches nothing and is indistinguishable from one that
+    was never scraped. The route answers **404, not 403** — a 403 would
+    confirm that somebody, somewhere, has that listing.
+    """
+    db = get_db()
+    result = await db.scraped_jobs.delete_one({"user_id": user_id, "job_hash": job_hash})
+    return result.deleted_count > 0

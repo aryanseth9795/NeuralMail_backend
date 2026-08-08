@@ -1,8 +1,9 @@
 """In-memory stand-in for the Motor database `shared.mongodb.get_db()` returns.
 
 Not a test module (pytest won't collect it) — a helper shared by
-test_mongodb_scoping.py and test_jobs_isolation.py. It does two jobs, and
-deliberately does them in one object:
+test_mongodb_scoping.py and the two-user isolation tests
+(test_jobs_isolation.py, test_gform_isolation.py, test_scraper_isolation.py).
+It does two jobs, and deliberately does them in one object:
 
 1. It **records** every operation (collection, kind, filter / inserted
    document / aggregate pipeline) so the systematic scoping test can assert
@@ -117,6 +118,11 @@ class InsertOneResult:
 
 
 @dataclass
+class InsertManyResult:
+    inserted_ids: list
+
+
+@dataclass
 class UpdateResult:
     matched_count: int
     modified_count: int
@@ -186,13 +192,34 @@ class FakeCollection:
         self._database = database
         self.documents: list[dict] = []
 
+    def _store(self, document: dict, kind: str) -> dict:
+        """Insert one document the way PyMongo/Motor really do it.
+
+        The generated `_id` is written into the **caller's** dict, in place,
+        because that is what the driver does — and it is a trap with teeth:
+        an ObjectId has no JSON encoder, so a writer that hands its inserted
+        dicts back to a route (shared/mongodb.py:save_scraped_jobs does
+        exactly that) breaks serialization unless it inserts copies. A fake
+        that quietly copied first would let that bug through green.
+
+        What gets *stored* is a copy, matching the server actually holding
+        its own document rather than a live reference to the client's.
+        """
+        if "_id" not in document:
+            document["_id"] = ObjectId()
+        stored = dict(document)
+        self._database._record(Operation(self.name, kind, document=stored))
+        self.documents.append(stored)
+        return stored
+
     async def insert_one(self, document: dict):
-        doc = dict(document)
-        if "_id" not in doc:
-            doc["_id"] = ObjectId()
-        self._database._record(Operation(self.name, "insert_one", document=doc))
-        self.documents.append(doc)
-        return InsertOneResult(doc["_id"])
+        return InsertOneResult(self._store(document, "insert_one")["_id"])
+
+    async def insert_many(self, documents: list, ordered: bool = True):
+        # One recorded Operation per document, not per call: the scoping
+        # sweep asserts on `operation.document`, and a batch insert whose
+        # third row is unowned must fail it just as loudly as a single one.
+        return InsertManyResult([self._store(doc, "insert_many")["_id"] for doc in documents])
 
     async def find_one(self, filter: dict):
         self._database._record(Operation(self.name, "find_one", filter=filter))

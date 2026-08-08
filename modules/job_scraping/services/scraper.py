@@ -4,7 +4,8 @@ import math
 from typing import List, Dict, Any
 from jobspy import scrape_jobs
 
-from modules.job_scraping.services.dedup import filter_new_jobs, save_new_jobs
+from modules.job_scraping.services.dedup import filter_new_jobs, generate_job_hash
+from shared import mongodb
 
 logger = logging.getLogger(__name__)
 
@@ -80,13 +81,20 @@ async def _scrape_site(site: str, role: str, results_wanted: int) -> list:
         return []
 
 
-async def scrape_for_roles(roles: List[str], max_results_per_role: int = 10) -> Dict[str, Any]:
+async def scrape_for_roles(
+    roles: List[str], max_results_per_role: int = 10, *, user_id: str
+) -> Dict[str, Any]:
     """Orchestrates the scraping pipeline using python-jobspy.
 
     Each site is tried independently so a 403 from one board
     doesn't block results from the others.
     Returns ALL found jobs (including duplicates) so the frontend
     can display them; `new_jobs` count reflects only newly saved ones.
+
+    `user_id` is required and keyword-only, matching shared/mongodb.py's
+    convention: it comes from `str(current_user["_id"])` at the route and
+    scopes both halves of the storage step — which listings count as already
+    seen, and who the saved rows belong to.
     """
     total_found = 0
     new_jobs_count = 0
@@ -107,7 +115,6 @@ async def scrape_for_roles(roles: List[str], max_results_per_role: int = 10) -> 
         unique_role_jobs = []
         seen_hashes = set()
         for job in role_jobs:
-            from modules.job_scraping.services.dedup import generate_job_hash
             j_hash = generate_job_hash(job)
             if j_hash not in seen_hashes:
                 seen_hashes.add(j_hash)
@@ -121,10 +128,12 @@ async def scrape_for_roles(roles: List[str], max_results_per_role: int = 10) -> 
         # total_found is now the number of UNIQUE jobs found this run
         total_found += len(unique_role_jobs)
 
-        # 2. Cross-run deduplication against MongoDB (only new ones hit MongoDB)
-        new_jobs = await filter_new_jobs(unique_role_jobs)
+        # 2. Cross-run deduplication against MongoDB, within this user's own
+        #    listings only — another user having scraped the same posting must
+        #    not make it invisible here.
+        new_jobs = await filter_new_jobs(unique_role_jobs, user_id=user_id)
         if new_jobs:
-            saved = await save_new_jobs(new_jobs)
+            saved = await mongodb.save_scraped_jobs(new_jobs, user_id=user_id)
             if saved:
                 new_jobs_count += saved
                 logger.info(f"Saved {saved} new jobs for role '{role}'")

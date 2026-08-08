@@ -1,25 +1,38 @@
+"""Deduplication for scraped job listings.
+
+Two things live here, and only two: the content hash that identifies a job,
+and the per-user filter built on top of it. Neither touches MongoDB directly
+any more.
+
+Until Task 1.5c this module owned its own `_get_collection()` and queried
+`scraped_jobs` itself. That put the collection outside the reflection-driven
+sweep in tests/test_mongodb_scoping.py, which only ever looks at
+`shared/mongodb.py` — so an unscoped `scraped_jobs` query added here would
+have failed nothing. All the data access moved into `shared/mongodb.py`;
+`generate_job_hash` stayed, because it is pure.
+"""
+
 from datetime import datetime, timezone
 import hashlib
-import logging
 from typing import Dict, Any, List
 
-from shared.mongodb import get_db  # use the function, NOT the _db variable
+from shared import mongodb
 
-logger = logging.getLogger(__name__)
-
-COLLECTION_NAME = "scraped_jobs"
-
-
-def _get_collection():
-    """Return the scraped_jobs Motor collection, or None if DB is unavailable."""
-    db = get_db()
-    if db is None:
-        return None
-    return db[COLLECTION_NAME]
+# No logger here any more: the one thing this module used to log was the
+# storage failure in `save_new_jobs`, and that moved to
+# `mongodb.save_scraped_jobs` along with the insert itself.
 
 
 def generate_job_hash(job: Dict[str, Any]) -> str:
-    """Creates a deterministic hash based on apply link → company|role|location → description."""
+    """Creates a deterministic hash based on apply link → company|role|location → description.
+
+    Content-based and **user-independent**, deliberately: the hash identifies
+    *the job*, and per-user scoping happens in the lookup
+    (`mongodb.scraped_job_exists`), not in the hash input. Folding a user_id in
+    here would make the same posting hash differently for every user, change
+    an identifier the API already returns in plaintext, and rule out ever
+    sharing a catalog between users.
+    """
     url = str(job.get("job_apply_link", "") or "").strip()
     company = str(job.get("company_name", "") or "").lower().strip()
     role = str(job.get("role", "") or "").lower().strip()
@@ -37,44 +50,22 @@ def generate_job_hash(job: Dict[str, Any]) -> str:
     return hashlib.md5(hash_input.encode("utf-8")).hexdigest()
 
 
-async def filter_new_jobs(jobs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Stamp each job with hash + timestamp, return only jobs not already in MongoDB."""
-    collection = _get_collection()
+async def filter_new_jobs(jobs: List[Dict[str, Any]], *, user_id: str) -> List[Dict[str, Any]]:
+    """Stamp each job with hash + timestamp, return the ones this user has not
+    already scraped.
 
+    "This user" is the whole point of the `user_id` argument. The existence
+    check it feeds used to be global, so the first user to scrape a role
+    silently suppressed those listings for everybody else — see
+    `mongodb.scraped_job_exists`.
+    """
     new_jobs = []
     for job in jobs:
         job_hash = generate_job_hash(job)
         job["job_hash"] = job_hash
         job["scraped_at"] = datetime.now(timezone.utc).isoformat()
 
-        if collection is None:
-            # DB unavailable — treat everything as new (no dedup possible)
+        if not await mongodb.scraped_job_exists(job_hash, user_id=user_id):
             new_jobs.append(job)
-        else:
-            existing = await collection.find_one({"job_hash": job_hash})
-            if not existing:
-                new_jobs.append(job)
 
     return new_jobs
-
-
-async def save_new_jobs(jobs: List[Dict[str, Any]]) -> int:
-    """Insert new job listings into MongoDB. Returns count inserted."""
-    if not jobs:
-        return 0
-
-    collection = _get_collection()
-    if collection is None:
-        logger.error("Cannot save jobs — MongoDB collection unavailable.")
-        return 0
-
-    try:
-        # Insert COPIES — Motor's insert_many injects _id:ObjectId into each dict
-        # in-place. If we insert the originals, the caller's dicts become
-        # non-serializable by Pydantic (ObjectId has no JSON encoder).
-        copies = [{**job} for job in jobs]
-        result = await collection.insert_many(copies, ordered=False)
-        return len(result.inserted_ids)
-    except Exception as e:
-        logger.error(f"Failed to save scraped jobs: {e}")
-        return 0
