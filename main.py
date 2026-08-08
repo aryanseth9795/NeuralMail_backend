@@ -78,7 +78,16 @@ class FlexibleCORSMiddleware(BaseHTTPMiddleware):
                 headers={
                     "Access-Control-Allow-Origin": origin,
                     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS, PATCH",
-                    "Access-Control-Allow-Headers": "*",
+                    # Not "*": per the Fetch spec, "*" is not treated as a
+                    # wildcard at all on credentialed requests (this
+                    # middleware always sets Allow-Credentials: true), and
+                    # even on non-credentialed ones "*" explicitly excludes
+                    # Authorization. With "*", the moment a caller attaches
+                    # a bearer token (Task 1.5 onward), the preflight for
+                    # that request fails and every authenticated
+                    # cross-origin call breaks. List the headers this API
+                    # actually needs explicitly instead.
+                    "Access-Control-Allow-Headers": "Authorization, Content-Type",
                     "Access-Control-Allow-Credentials": "true",
                     "Access-Control-Max-Age": "600",
                 },
@@ -90,7 +99,10 @@ class FlexibleCORSMiddleware(BaseHTTPMiddleware):
             response.headers["Access-Control-Allow-Origin"] = origin
             response.headers["Access-Control-Allow-Credentials"] = "true"
             response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS, PATCH"
-            response.headers["Access-Control-Allow-Headers"] = "*"
+            # See the matching comment in the preflight branch above: "*" is
+            # not a real wildcard on credentialed requests and excludes
+            # Authorization even when it is, so list headers explicitly.
+            response.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
 
         return response
 

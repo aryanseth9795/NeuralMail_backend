@@ -57,12 +57,38 @@ def get_gemini_api_key() -> str:
     # back to the process-wide key from settings. Task 1.5 replaces this with the
     # calling user's decrypted key. This is the ONLY place that decision is made.
 
-    Task 1.5's replacement is mechanical: give this function a
-    `user: dict = Depends(get_current_user)` parameter and return
-    `keys_service.get_user_key(user, "gemini_api_key")` (mapping KeyNotConfigured
-    and KeyUndecryptable to 4xx). Nothing below this line in the call chain —
-    `shared/llm.py` least of all — needs to change, because every LLM function
-    already takes the key as an explicit argument.
+    Task 1.5's replacement is NOT "give this function a
+    `user: dict = Depends(get_current_user)` parameter" — that only resolves
+    for a function FastAPI itself calls as part of a route signature. Every
+    current call site invokes this function *directly*, as a plain
+    synchronous call, not as a FastAPI dependency:
+
+        modules/mail/routers/apply.py:71    (apply_unified)
+        modules/mail/routers/apply.py:158   (apply_regenerate — a different handler)
+        modules/mail/routers/reapply.py:139
+        modules/gform/routers/fill_form.py:48
+
+    Adding a `Depends(...)` default to *this* function's body would do
+    nothing for any of those direct calls — FastAPI only resolves Depends
+    defaults for parameters of functions it invokes itself (route handlers,
+    or dependencies of dependencies), not for a helper called mid-body by
+    ordinary Python. Calling this function directly with that signature
+    would bind `user` to the raw `fastapi.params.Depends` sentinel object,
+    which would fail at call time, not at import — the bug wouldn't surface
+    until the endpoint actually ran.
+
+    The actual swap is at each of the four call sites above: each one's
+    *route handler* signature gains its own
+    `api_key: str = Depends(get_gemini_api_key)` parameter (FastAPI resolves
+    the dependency chain — get_gemini_api_key requiring
+    `user: dict = Depends(get_current_user)` — before the handler body
+    runs), and the handler body's own
+    `api_key = get_gemini_api_key()` call is deleted in favor of the
+    injected parameter. This function's own signature does change (it gains
+    the `user` parameter so FastAPI can resolve it as a dependency), but
+    nothing below it in the call chain — `shared/llm.py` least of all —
+    needs to change, because every LLM function already takes the key as an
+    explicit argument.
 
     It lives here, rather than in `shared/`, precisely so that swap does not
     force `shared/` to import from `modules/`.
