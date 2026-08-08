@@ -4,27 +4,34 @@ import asyncio
 import time
 from collections import deque
 import logging
-from google.api_core.exceptions import ResourceExhausted
 from google.genai.errors import APIError
 
 logger = logging.getLogger(__name__)
 
 
 def _is_quota_error(exc: BaseException) -> bool:
-    """True for a 429 / quota-exhausted response from either Gemini SDK.
+    """True for a 429 / quota-exhausted response from the Gemini SDK.
 
     `google-generativeai` surfaced quota exhaustion as google.api_core's
-    ResourceExhausted. `google-genai` (Task 1.3) never raises that type — it
-    raises google.genai.errors.ClientError, a subclass of APIError, carrying
-    the HTTP status in `.code`. Matching on ResourceExhausted alone after the
-    migration would silently drop every 429 into the generic-error branch, so
-    a real quota failure would end up re-raised as a raw SDK error instead of
-    the friendly "temporarily busy" message. Both types are recognized here;
-    the api_core one stays because google-generativeai is still installed for
-    ChromaDB until Phase 1.4.
+    ResourceExhausted, and this module used to catch exactly that.
+    `google-genai` (Task 1.3) never raises it — it raises
+    google.genai.errors.ClientError, a subclass of APIError, carrying the HTTP
+    status in `.code`. Matching on ResourceExhausted alone after the migration
+    would have silently dropped every 429 into the generic-error branch, so a
+    real quota failure would surface as a raw SDK error instead of the friendly
+    "temporarily busy" message.
+
+    The old ResourceExhausted arm is deliberately gone rather than kept for the
+    transition. It is unreachable: this limiter's only production consumer is
+    shared/llm.py, which is entirely on google-genai, and google-genai does not
+    depend on google-api-core at all (that package reaches this venv solely
+    through google-generativeai). Keeping the arm would also have meant keeping
+    `from google.api_core.exceptions import ResourceExhausted` at module scope —
+    a hard import of a package that exists only because of the legacy SDK. When
+    Phase 1.4 drops google-generativeai, that line would have become an
+    ImportError taking down every LLM path and app boot, not merely the RAG path
+    Phase 1.4 expects to touch.
     """
-    if isinstance(exc, ResourceExhausted):
-        return True
     return isinstance(exc, APIError) and getattr(exc, "code", None) == 429
 
 

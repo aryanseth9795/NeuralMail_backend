@@ -91,6 +91,33 @@ def _response_text(response) -> str:
     return text
 
 
+def _embedding_vectors(response, expected: int) -> List[List[float]]:
+    """Pull the vectors off an EmbedContentResponse, in request order.
+
+    Both `EmbedContentResponse.embeddings` and `ContentEmbedding.values` are
+    Optional in google-genai's own types, so the happy-path
+    `response.embeddings[0].values` would degrade into a `TypeError:
+    'NoneType' is not subscriptable` or a silent `None` in the returned vector
+    list. `_response_text` guards the generate path for the same reason; this
+    is its counterpart for the embed path. `expected` is the number of inputs
+    sent, so a short or reordered batch is caught here rather than silently
+    mis-aligning vectors against the texts they are supposed to describe.
+    """
+    embeddings = response.embeddings
+    if not embeddings:
+        raise RuntimeError("Gemini returned no embeddings.")
+    if len(embeddings) != expected:
+        raise RuntimeError(
+            f"Gemini returned {len(embeddings)} embeddings for {expected} input(s)."
+        )
+    vectors = []
+    for i, embedding in enumerate(embeddings):
+        if embedding.values is None:
+            raise RuntimeError(f"Gemini returned an embedding with no values at index {i}.")
+        vectors.append(embedding.values)
+    return vectors
+
+
 def _parse_json_response(text: str) -> dict:
     """Parse JSON from LLM response, handling markdown code fences."""
     text = text.strip()
@@ -112,21 +139,43 @@ def _parse_json_response(text: str) -> dict:
         return json.loads(text)
     except json.JSONDecodeError as e:
         # Two independent salvage attempts, not an if/elif chain. They used to
-        # be chained, which meant a single unmatched '[' anywhere before the
-        # object — one stray bracket in the model's prose, e.g.
+        # be chained, which meant a stray '[' anywhere before the object — one
+        # unmatched bracket in the model's prose, e.g.
         # 'Options [a, b and the result is {"role":"dev"}' — entered the array
-        # branch, found no closing ']', returned nothing, and skipped the
-        # object branch entirely, discarding a perfectly good {...}.
+        # branch, returned nothing, and skipped the object branch entirely,
+        # discarding a perfectly good {...}.
+        #
+        # The array attempt can fail in two distinct ways and BOTH have to fall
+        # through, which is why its json.loads is guarded rather than bare:
+        #   - no closing ']' at all       -> `if end_idx != -1` is False
+        #   - a ']' exists but the span isn't valid JSON, e.g.
+        #     'Options [a, b] and the result is {"role":"dev"}'
+        #                                   -> json.loads raises a NEW error
+        # An unguarded json.loads here lets that second error escape this
+        # `except` block untouched, skipping object salvage just as the old
+        # if/elif did — and it is worse than the original `e`, because it points
+        # at a character inside the array substring rather than at the response.
+        # A model listing options in prose usually *does* close its bracket, so
+        # this is the commoner shape of the two.
+        #
+        # The object attempt's json.loads is deliberately left unguarded: it is
+        # the LAST attempt, so there is nothing left to fall through to, and its
+        # error points inside the {...} span — the most specific diagnostic
+        # available — rather than at char 0 of the whole response.
+        #
         # Whichever marker comes first is still tried first, so inputs where
         # both salvages could succeed keep their existing winner. The original
-        # error is re-raised only when both attempts fail.
+        # error is re-raised whenever neither salvage had anything to try.
         start_idx = text.find('[')
         start_obj_idx = text.find('{')
 
         if start_idx != -1 and (start_obj_idx == -1 or start_idx < start_obj_idx):
             end_idx = text.rfind(']')
             if end_idx != -1:
-                return json.loads(text[start_idx:end_idx + 1])
+                try:
+                    return json.loads(text[start_idx:end_idx + 1])
+                except json.JSONDecodeError:
+                    pass  # fall through to object salvage
         if start_obj_idx != -1:
             end_idx = text.rfind('}')
             if end_idx != -1:
@@ -247,7 +296,7 @@ async def embed_text(api_key: str, text: str) -> List[float]:
             contents=text,
             config=types.EmbedContentConfig(task_type="RETRIEVAL_DOCUMENT"),
         )
-        return result.embeddings[0].values
+        return _embedding_vectors(result, expected=1)[0]
 
     return await limiter.call_with_rate_limit(_call)
 
@@ -265,6 +314,6 @@ async def embed_texts(api_key: str, texts: List[str]) -> List[List[float]]:
             contents=texts,
             config=types.EmbedContentConfig(task_type="RETRIEVAL_DOCUMENT"),
         )
-        return [embedding.values for embedding in result.embeddings]
+        return _embedding_vectors(result, expected=len(texts))
 
     return await limiter.call_with_rate_limit(_call)

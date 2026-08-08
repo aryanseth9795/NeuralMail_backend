@@ -1,33 +1,41 @@
 """Characterization tests for shared.llm._parse_json_response.
 
-These tests pin the CURRENT behaviour of the parser (shared/llm.py:37-67), not
-the behaviour it "should" have. Task 1.3 replaces the Gemini SDK underneath
-this function, changing the shape of text it receives; these tests are the
-regression net that proves that migration didn't change parsing behaviour.
+These tests pin the behaviour of `shared.llm._parse_json_response`. They were
+written as characterization tests for Task 1.3, which replaced the Gemini SDK
+underneath this function and so changed the shape of text it receives; they
+are the regression net proving that migration did not change parsing
+behaviour. Every one of them passed unmodified across the SDK swap.
 
 One thing is deliberately documented here rather than "fixed":
   - The function is annotated `-> dict` but a JSON array input returns a
     `list` (see test_clean_json_array_returns_list_not_dict).
 
-A second oddity was pinned here as current behaviour and has since been
-fixed: when `[` preceded `{` in salvage but the array had no closing `]`,
-the function raised the ORIGINAL error instead of falling through to try
-the object salvage, discarding a valid `{...}` present later in the text.
-That test now asserts the fixed behaviour and was renamed accordingly (see
-test_unclosed_array_falls_through_to_object_salvage) — which is a
+Two oddities were originally pinned here as current behaviour and have since
+been fixed, both in the same salvage path: when `[` preceded `{`, a failing
+array salvage aborted the whole attempt instead of falling through to the
+object salvage, so a valid `{...}` later in the same text was discarded. The
+array salvage can fail two ways — no closing `]` at all, or a `]` that exists
+but bounds something that isn't JSON — and both now fall through. Those tests
+assert the fixed behaviour and are named for it (see
+test_unclosed_array_falls_through_to_object_salvage and
+test_closed_but_invalid_array_falls_through_to_object_salvage), which is a
 characterization test doing exactly its job.
 
-Every test here passes against the unmodified shared/llm.py. See
-.superpowers/sdd/roadmap/task-1.0-report.md for the full write-up of
-behavioural oddities found while writing these tests.
+The reverse direction is NOT symmetric and that is deliberate: a failing
+object salvage does not fall through to an array salvage. See the comment in
+`shared/llm.py:_parse_json_response` for why.
 
-Note on import safety: importing `shared.llm` (module-level `import
-google.generativeai as genai`) does not require a Gemini API key. Settings
-are only read lazily inside `_get_client()` / `_get_limiter_instance()`,
-which this test file never calls, and `SharedSettings.gemini_api_key`
-defaults to `""`. Every test in this file collecting and running at all is
-itself evidence of this: if import required a key, collection would fail
-before any test could run.
+See .superpowers/sdd/roadmap/task-1.0-report.md for the full write-up of
+behavioural oddities found while writing these tests, and
+task-1.3-report.md for the salvage fixes.
+
+Note on import safety: importing `shared.llm` does not require a Gemini API
+key. Its SDK import (`from google import genai`) is inert, no client is built
+at module scope, and settings are only read lazily inside the functions this
+test file never calls; `SharedSettings.gemini_api_key` also defaults to `""`.
+Every test in this file collecting and running at all is itself evidence of
+this: if import required a key, collection would fail before any test could
+run.
 """
 
 import json
@@ -178,12 +186,58 @@ def test_unclosed_array_falls_through_to_object_salvage():
 
     The two salvage attempts are now independent, so a failed array salvage
     falls through to the object salvage instead of aborting. The original
-    error is re-raised only when BOTH attempts fail (see
+    error is re-raised when neither salvage had anything to try (see
     test_unparseable_input_raises_json_decode_error, still red-lining that
     path).
+
+    This covers the FIRST of the two ways the array attempt can fail (no
+    closing ']' at all). See
+    test_closed_but_invalid_array_falls_through_to_object_salvage for the
+    second, which is the commoner one in practice.
     """
     text = 'prefix [1,2,3 then {"a":1} end'
     assert _parse_json_response(text) == {"a": 1}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param(
+            'Options [a, b] and the result is {"role":"dev"}',
+            id="bracketed_prose_list_before_object",
+        ),
+        pytest.param(
+            'Choose one of [Python, Java]. Result: {"role":"dev"}',
+            id="enumerated_options_before_object",
+        ),
+        pytest.param(
+            'Pick [A] or [B]. Answer: {"x": 1}',
+            id="two_closed_brackets_before_object",
+        ),
+    ],
+)
+def test_closed_but_invalid_array_falls_through_to_object_salvage(text):
+    """Case 13b -- the array attempt's OTHER failure mode.
+
+    '[' precedes '{', so the array branch is entered, and this time
+    text.rfind(']') does find a closing bracket -- so `if end_idx != -1` is
+    True and json.loads actually runs on the span. The span is prose, not
+    JSON ('[a, b]', '[Python, Java]', '[A] or [B]'), so json.loads raises a
+    NEW JSONDecodeError.
+
+    That new error is not the `e` being handled, so an unguarded json.loads
+    lets it escape the `except json.JSONDecodeError as e:` block entirely --
+    skipping object salvage exactly like the old if/elif chain did, and
+    reporting a position inside the array substring (char 1) rather than
+    anything about the response. Strictly more misleading than the original
+    error it replaced.
+
+    This shape is the likelier of the two in practice: a model enumerating
+    options in prose normally does close its bracket. Guarding the array
+    attempt's json.loads makes both failure modes fall through to object
+    salvage, so the valid trailing object is recovered.
+    """
+    assert _parse_json_response(text) == json.loads(text[text.index("{"):])
 
 
 # ---------------------------------------------------------------------------
