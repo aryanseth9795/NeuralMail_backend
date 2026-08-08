@@ -2,13 +2,13 @@
 
 Used by both NeuralMailer and NeuralAgent microservices.
 
-## User scoping (Task 1.5a)
+## User scoping (Tasks 1.5a, 1.5b)
 
-Every query against `batches`, `applications` and `reapplications` is scoped
-to exactly one user. Three rules hold for all of them, and any function added
-to those collections later must hold them too — tests/test_mongodb_scoping.py
-enforces this by reflection, so a new unscoped function fails the suite rather
-than shipping:
+Every query against `batches`, `applications`, `reapplications` and (as of
+Task 1.5b) `form_sessions` is scoped to exactly one user. Three rules hold for
+all of them, and any function added to those collections later must hold them
+too — tests/test_mongodb_scoping.py enforces this by reflection, so a new
+unscoped function fails the suite rather than shipping:
 
 1. **`user_id` is a required, keyword-only argument.** Keyword-only on
    purpose: it is never interchangeable with a client-supplied identifier
@@ -31,10 +31,12 @@ than shipping:
    5-byte random component is fixed per process and its 3-byte counter is
    sequential), so "the id is hard to guess" was never the control here.
 
-Note: `form_sessions` / `form_applications` below are deliberately *not* yet
-scoped — they belong to Task 1.5b. See DEFERRED_TO_LATER_TASKS in
-tests/test_mongodb_scoping.py, which lists them explicitly so they are
-excluded on purpose rather than by oversight.
+`form_applications` and the preview/edit functions on `form_sessions`
+(`get_form_session`, `update_form_session`, `delete_form_session`,
+`save_form_application`, `get_form_applications`) were deleted by Task 1.5b:
+`git grep` found zero callers for any of them repo-wide, and scoping dead code
+just creates the illusion that it was reviewed. If that preview/edit flow is
+built later, build it against the conventions above.
 """
 
 import asyncio
@@ -84,17 +86,22 @@ async def close_db():
 
 
 async def ensure_indexes() -> None:
-    """Create the compound indexes the user-scoped `applications` queries need.
+    """Create the compound indexes the user-scoped queries need.
 
-    Both are prefixed on `user_id` because that is now the one filter every
-    query carries; the second key is whatever that query actually sorts or
-    ranges on (verified against the query shapes below, not guessed):
+    Both `applications` indexes are prefixed on `user_id` because that is now
+    the one filter every query carries; the second key is whatever that query
+    actually sorts or ranges on (verified against the query shapes below, not
+    guessed):
 
       * `(user_id, applied_at desc)` — get_applications' default sort,
         get_applications_by_date_range's range + sort, and
         get_dashboard_stats' this_week/today range counts.
       * `(user_id, status)` — get_dashboard_stats' sent/failed/rejected
         counts and get_applications' optional status filter.
+
+    `form_sessions` gets the same shape for the same reason: list_form_sessions
+    (Task 1.5b) filters on `user_id` and sorts on `created_at` descending, so
+    `(user_id, created_at desc)` covers it exactly.
 
     `batches` needs neither: it is keyed by a client-supplied `_id` that
     already has Mongo's unique index, and `user_id` there is a single-document
@@ -108,23 +115,24 @@ async def ensure_indexes() -> None:
     try:
         db = get_db()
         # return_exceptions: a bare gather propagates the first failure and
-        # leaves its sibling running, which on an unreachable Mongo means a
+        # leaves its siblings running, which on an unreachable Mongo means a
         # "Task exception was never retrieved" warning at every boot. Collect
-        # both outcomes and log them instead.
+        # every outcome and log them instead.
         results = await asyncio.wait_for(
             asyncio.gather(
                 db.applications.create_index([("user_id", 1), ("applied_at", -1)]),
                 db.applications.create_index([("user_id", 1), ("status", 1)]),
+                db.form_sessions.create_index([("user_id", 1), ("created_at", -1)]),
                 return_exceptions=True,
             ),
             timeout=_INDEX_CREATION_TIMEOUT_SECONDS,
         )
     except Exception as e:
-        logger.error("Could not ensure applications indexes: %s", e, exc_info=True)
+        logger.error("Could not ensure indexes: %s", e, exc_info=True)
     else:
         for result in results:
             if isinstance(result, BaseException):
-                logger.error("Could not ensure an applications index: %s", result, exc_info=result)
+                logger.error("Could not ensure an index: %s", result, exc_info=result)
 
 
 # ── NeuralMailer: Batch storage (HITL review) ──
@@ -320,73 +328,48 @@ async def get_dashboard_stats(*, user_id: str) -> dict:
 
 
 # ── NeuralAgent: Form sessions ──
+#
+# `get_form_session`, `update_form_session`, `delete_form_session`,
+# `save_form_application` and `get_form_applications` (and the entire
+# `form_applications` collection) lived here until Task 1.5b. `git grep` found
+# zero callers for any of them repo-wide — the preview/edit flow they imply
+# was never wired up — so they were deleted rather than scoped, following the
+# precedent Task 1.5a set for `get_reapplications` / `get_reapplication_stats`
+# below.
 
-async def save_form_session(preview_id: str, data: dict) -> None:
-    """Save a form-fill session for user review."""
+async def save_form_session(preview_id: str, data: dict, *, user_id: str) -> None:
+    """Save a form-fill session for user review.
+
+    Built as a new dict, with `_id`/`user_id`/`created_at` applied *after* the
+    caller's fields — same rule as save_application/save_reapplication: the
+    owner comes from the token and cannot be overridden by anything in
+    `data`, and the caller's own dict is left untouched.
+    """
     db = get_db()
-    data["preview_id"] = preview_id
-    data["created_at"] = datetime.now(timezone.utc)
-    await db.form_sessions.insert_one({"_id": preview_id, **data})
+    doc = {
+        **data,
+        "_id": preview_id,
+        "preview_id": preview_id,
+        "user_id": user_id,
+        "created_at": datetime.now(timezone.utc),
+    }
+    await db.form_sessions.insert_one(doc)
 
 
-async def get_form_session(preview_id: str) -> Optional[dict]:
-    """Retrieve a form-fill session."""
+async def list_form_sessions(skip: int = 0, limit: int = 20, *, user_id: str) -> dict:
+    """List the caller's form-fill sessions, most recent first."""
     db = get_db()
-    doc = await db.form_sessions.find_one({"_id": preview_id})
-    if doc:
-        doc.pop("_id", None)
-    return doc
-
-
-async def update_form_session(preview_id: str, updates: dict) -> None:
-    """Update a form-fill session."""
-    db = get_db()
-    updates["updated_at"] = datetime.now(timezone.utc)
-    await db.form_sessions.update_one(
-        {"_id": preview_id},
-        {"$set": updates},
-    )
-
-
-async def delete_form_session(preview_id: str) -> bool:
-    """Delete a form-fill session."""
-    db = get_db()
-    result = await db.form_sessions.delete_one({"_id": preview_id})
-    return result.deleted_count > 0
-
-
-async def list_form_sessions(skip: int = 0, limit: int = 20) -> dict:
-    """List form-fill sessions, most recent first."""
-    db = get_db()
-    total = await db.form_sessions.count_documents({})
-    cursor = db.form_sessions.find({}).sort("created_at", -1).skip(skip).limit(limit)
+    query = {"user_id": user_id}
+    total = await db.form_sessions.count_documents(query)
+    cursor = db.form_sessions.find(query).sort("created_at", -1).skip(skip).limit(limit)
     sessions = []
     async for doc in cursor:
         doc["preview_id"] = str(doc.pop("_id", ""))
+        # Dropped for the same reason get_applications drops it: keeps the
+        # response contract byte-identical to what it was before Task 1.5b.
+        doc.pop("user_id", None)
         sessions.append(doc)
     return {"total": total, "sessions": sessions}
-
-
-# ── NeuralAgent: Form applications (completed) ──
-
-async def save_form_application(record: dict) -> str:
-    """Save a completed form-fill application record."""
-    db = get_db()
-    record["filled_at"] = datetime.now(timezone.utc)
-    result = await db.form_applications.insert_one(record)
-    return str(result.inserted_id)
-
-
-async def get_form_applications(skip: int = 0, limit: int = 20) -> dict:
-    """List completed form-fill applications."""
-    db = get_db()
-    total = await db.form_applications.count_documents({})
-    cursor = db.form_applications.find({}).sort("filled_at", -1).skip(skip).limit(limit)
-    apps = []
-    async for doc in cursor:
-        doc["_id"] = str(doc["_id"])
-        apps.append(doc)
-    return {"total": total, "applications": apps}
 
 
 # ── Re-Apply: date-range query (READ from applications, never writes) ──

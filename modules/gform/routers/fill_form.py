@@ -1,15 +1,32 @@
-"""Neural AI Form Fill Router for Chrome Extension."""
+"""Neural AI Form Fill Router for Chrome Extension.
+
+Both routes are behind `Depends(get_current_user)` (Task 1.5b) and every
+session they read or write is scoped to `str(current_user["_id"])`, the same
+convention shared/mongodb.py documents for the mail module.
+
+This does not make `fill_form` fully tenant-isolated: `vectorstore.query_profile`
+below reads from a process-wide singleton shared across every user (see
+shared/vectorstore.py, frozen until Phase 1.4), so one user's profile content
+can still surface in another user's generated answers even though the Mongo
+session it gets stamped into is correctly scoped. Scoping the storage layer
+and isolating the vector store are separate fixes; only the former is this
+task's job.
+
+Auth here also breaks `frontend/neural-mailer-extension/`, which calls
+POST /fill-form with no Authorization header — a separate repo, updated on
+its own schedule, not fixed by this change.
+"""
 
 import asyncio
 import uuid
 from datetime import datetime, timezone
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 from typing import List, Optional
 
 from shared import vectorstore, mongodb
-from modules.auth.deps import get_gemini_api_key
+from modules.auth.deps import get_current_user, get_gemini_api_key
 from modules.gform.utils import agent_parser
 
 router = APIRouter(tags=["Forms"])
@@ -42,8 +59,11 @@ class FillFormResponse(BaseModel):
 # ── Endpoints ──
 
 @router.post("/fill-form", response_model=FillFormResponse)
-async def fill_form(payload: FillFormRequest):
+async def fill_form(
+    payload: FillFormRequest, current_user: dict = Depends(get_current_user)
+):
     """Generate answers for scraped form questions and persist session to DB."""
+    user_id = str(current_user["_id"])
     session_id = str(uuid.uuid4())
     api_key = get_gemini_api_key()
     answers = []
@@ -108,7 +128,7 @@ async def fill_form(payload: FillFormRequest):
         "status": "filled",
         "filled_at": datetime.now(timezone.utc),
     }
-    await mongodb.save_form_session(session_id, session_record)
+    await mongodb.save_form_session(session_id, session_record, user_id=user_id)
 
     return FillFormResponse(
         session_id=session_id,
@@ -118,6 +138,9 @@ async def fill_form(payload: FillFormRequest):
 
 
 @router.get("/fill-form/history")
-async def form_fill_history(skip: int = 0, limit: int = 20):
-    """List past form-fill sessions, most recent first."""
-    return await mongodb.list_form_sessions(skip=skip, limit=limit)
+async def form_fill_history(
+    skip: int = 0, limit: int = 20, current_user: dict = Depends(get_current_user)
+):
+    """List the caller's past form-fill sessions, most recent first."""
+    user_id = str(current_user["_id"])
+    return await mongodb.list_form_sessions(skip=skip, limit=limit, user_id=user_id)

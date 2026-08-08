@@ -1,5 +1,5 @@
-"""The invariant Task 1.5a exists to protect: every query shared/mongodb.py
-issues is scoped to exactly one user.
+"""The invariant Tasks 1.5a and 1.5b exist to protect: every query
+shared/mongodb.py issues is scoped to exactly one user.
 
 This is written as a *systematic sweep* rather than one test per function, on
 purpose. The failure mode being guarded against is not "function #7 is wrong
@@ -45,6 +45,7 @@ OTHER_USER_ID = "6a76db085601ae5c18e7143e"
 # because the functions that take one call ObjectId() on it.
 APP_ID = "6a76db085601ae5c18e71440"
 BATCH_ID = "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9"
+PREVIEW_ID = "b1c2d3e4-f5a6-7081-9203-a4b5c6d7e8fa"
 
 RANGE_START = datetime(2026, 1, 1, tzinfo=timezone.utc)
 RANGE_END = RANGE_START + timedelta(days=30)
@@ -54,22 +55,22 @@ RANGE_END = RANGE_START + timedelta(days=30)
 # a name-prefix rule so that adding infrastructure is a deliberate act.
 INFRASTRUCTURE = frozenset({"close_db", "ensure_indexes"})
 
-# Functions Task 1.5a deliberately does NOT scope, each owned by a later
-# sub-task (see the brief's "Explicitly OUT of scope"). Listed by name so they
-# are excluded on purpose rather than by oversight: anything *not* in this set
+# Functions a later sub-task deliberately does not scope yet (see the
+# relevant brief's "Explicitly OUT of scope"). Listed by name so they are
+# excluded on purpose rather than by oversight: anything *not* in this set
 # must appear in CALL_TABLE below, so a newly added function is opted in by
 # default and can only be opted out by editing this constant — a visible,
-# reviewable act rather than a silent omission. Emptying this set is part of
-# the definition of done for Task 1.5b.
-DEFERRED_TO_LATER_TASKS = frozenset({
-    "save_form_session",       # form_sessions     -> Task 1.5b
-    "get_form_session",
-    "update_form_session",
-    "delete_form_session",
-    "list_form_sessions",
-    "save_form_application",   # form_applications -> Task 1.5b
-    "get_form_applications",
-})
+# reviewable act rather than a silent omission.
+#
+# Empty as of Task 1.5b: the `form_sessions` functions that used to be listed
+# here (save_form_session, list_form_sessions) now have real coverage in
+# CALL_TABLE, and their five dead siblings (get_form_session,
+# update_form_session, delete_form_session, save_form_application,
+# get_form_applications) were deleted from shared/mongodb.py — git grep found
+# zero callers for any of them repo-wide. Kept as a frozenset() rather than
+# removed outright so the next sub-task that needs to defer something has an
+# obvious place to add it.
+DEFERRED_TO_LATER_TASKS = frozenset()
 
 # Every function that must be scoped, with the arguments needed to call it
 # (everything except `user_id`, which the harness supplies).
@@ -89,6 +90,9 @@ CALL_TABLE: dict[str, dict] = {
     "get_applications_by_date_range": {"start_date": RANGE_START, "end_date": RANGE_END},
     # reapplications
     "save_reapplication": {"record": {"company_name": "Acme", "status": "sent"}},
+    # form_sessions
+    "save_form_session": {"preview_id": PREVIEW_ID, "data": {"form_url": "https://forms.example.com/x"}},
+    "list_form_sessions": {},
 }
 
 # Extra argument combinations for the functions with optional filters. These
@@ -106,6 +110,7 @@ FILTER_VARIANTS: list[tuple[str, dict]] = [
         "get_applications_by_date_range",
         {"start_date": RANGE_START, "end_date": RANGE_END, "status": "applied"},
     ),
+    ("list_form_sessions", {"skip": 5, "limit": 2}),
 ]
 
 
