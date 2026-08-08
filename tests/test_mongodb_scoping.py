@@ -109,16 +109,46 @@ FILTER_VARIANTS: list[tuple[str, dict]] = [
 ]
 
 
-def _discovered_functions() -> set[str]:
-    """Every public async function defined in shared.mongodb itself.
+def _is_async_callable(obj) -> bool:
+    """Coroutine functions *and* async generator functions.
 
-    Async, because Motor's API is: a synchronous data-access function in this
-    module could not await a collection call, so there is nothing for a sync
-    helper to leave unscoped. `get_db` is sync and therefore not discovered.
+    Both, because they are disjoint categories in `inspect` and only the first
+    is obvious: `inspect.iscoroutinefunction` returns False for
+    `async def ... yield ...`, which is exactly the shape a streaming reader
+    would take —
+
+        async def iter_applications(*, since):
+            async for doc in db.applications.find({}):   # unscoped
+                yield doc
+
+    — and this module currently returns whole lists, so a streaming reader is
+    a plausible next addition. Checking only iscoroutinefunction would leave
+    one invisible to all three layers of this sweep at once.
+    """
+    return inspect.iscoroutinefunction(obj) or inspect.isasyncgenfunction(obj)
+
+
+def _discovered_functions() -> set[str]:
+    """Every public async data-access function defined in shared.mongodb itself.
+
+    Two exclusions, both deliberate:
+
+    * **Sync functions.** Motor's API is awaitable, so a synchronous function
+      in this module cannot issue a query at all. `get_db` is the only one and
+      it opens the connection rather than reading through it.
+    * **Underscore-prefixed helpers.** A private helper is only reachable
+      through a public function, and the behavioural layer records *every*
+      operation a public call produces — including the ones its helpers issue
+      — so an unscoped query inside a private helper still fails
+      `test_every_query_is_scoped_to_the_caller`. Requiring private helpers in
+      CALL_TABLE would instead demand they be independently callable, which is
+      not a constraint worth imposing. A private helper that no public
+      function calls is dead code, and this file is not the thing that should
+      catch that.
     """
     return {
         name
-        for name, obj in inspect.getmembers(mongodb, inspect.iscoroutinefunction)
+        for name, obj in inspect.getmembers(mongodb, _is_async_callable)
         if not name.startswith("_") and obj.__module__ == mongodb.__name__
     }
 
@@ -148,7 +178,17 @@ def _assert_operation_is_scoped(operation, user_id: str) -> None:
 
 async def _call_and_collect(monkeypatch, name: str, kwargs: dict, user_id: str = USER_ID):
     db = install_fake_db(monkeypatch)
-    await getattr(mongodb, name)(**kwargs, user_id=user_id)
+    function = getattr(mongodb, name)
+
+    if inspect.isasyncgenfunction(function):
+        # Drained rather than awaited, so a streaming reader added later can go
+        # straight into CALL_TABLE instead of forcing whoever adds it to
+        # restructure this harness (and be tempted to skip it instead).
+        async for _ in function(**kwargs, user_id=user_id):
+            pass
+    else:
+        await function(**kwargs, user_id=user_id)
+
     return db
 
 
@@ -324,21 +364,67 @@ async def test_a_users_own_row_is_still_reachable(monkeypatch):
     assert await mongodb.delete_application(APP_ID, user_id=USER_ID) is True
 
 
-async def test_update_application_status_reports_success_for_an_unchanged_status(monkeypatch):
-    """Regression net for the matched_count/modified_count switch: re-setting
-    a status to the value it already holds is a successful update of a row
-    the caller owns, not a 404."""
-    db = install_fake_db(monkeypatch)
-    db.applications.documents.append(
-        {"_id": mongodb.ObjectId(APP_ID), "user_id": USER_ID, "status": "applied"}
-    )
+class _FrozenClock:
+    """Stands in for shared.mongodb's `datetime`, exposing only `now()` —
+    the one thing update_application_status uses it for."""
 
-    # Same status, and the fake reports modified_count=0 when nothing changed
-    # (updated_at is what makes the real driver report 1 — which is exactly
-    # why relying on modified_count was fragile).
+    def __init__(self, instant: datetime):
+        self._instant = instant
+
+    def now(self, tz=None) -> datetime:
+        return self._instant
+
+
+async def test_update_application_status_reports_a_match_not_a_modification(monkeypatch):
+    """Pins `matched_count` over `modified_count` at the only point where the
+    two actually differ.
+
+    Getting here takes a frozen clock, and that is the whole point. The same
+    `$set` always writes a fresh `updated_at`, so in ordinary use the document
+    *does* change and both implementations agree — which is why the naive
+    version of this test ("re-set a status to its current value, assert True")
+    pins nothing at all: it passes just as happily against
+    `modified_count > 0`.
+
+    The two diverge only when the write is a genuine no-op: same status *and*
+    same `updated_at`. Freezing the clock and seeding that exact timestamp
+    constructs it. In production this is the sub-millisecond double-submit
+    case, not the everyday one — narrow, but it is the boundary that shows
+    what the function is really being asked. "Did I find a row this user
+    owns" is the question behind the route's 404; "did anything change" never
+    was.
+    """
+    frozen = datetime(2026, 3, 4, 5, 6, 7, tzinfo=timezone.utc)
+    monkeypatch.setattr(mongodb, "datetime", _FrozenClock(frozen))
+
+    db = install_fake_db(monkeypatch)
+    db.applications.documents.append({
+        "_id": mongodb.ObjectId(APP_ID),
+        "user_id": USER_ID,
+        "status": "applied",
+        "updated_at": frozen,
+    })
+
     result = await mongodb.update_application_status(APP_ID, "applied", user_id=USER_ID)
 
-    assert result is True
+    update = next(op for op in db.operations if op.kind == "update_one")
+    assert update.filter["user_id"] == USER_ID
+
+    # Guard the guard. Replay the identical write and assert the fake really
+    # does report it as matched-but-unmodified. Without this, a future change
+    # to the fake's modified_count bookkeeping would silently turn the
+    # assertion below back into the non-discriminating version it replaced —
+    # green, and pinning nothing.
+    replay = await db.applications.update_one(
+        {"_id": mongodb.ObjectId(APP_ID), "user_id": USER_ID},
+        {"$set": {"status": "applied", "updated_at": frozen}},
+    )
+    assert (replay.matched_count, replay.modified_count) == (1, 0)
+
+    assert result is True, (
+        "a no-op write to a row the caller owns must still report success — "
+        "reporting modified_count here would 404 an application that exists"
+    )
 
 
 # ── 6. The dashboard aggregate ──

@@ -216,6 +216,12 @@ async def get_applications(
     applications = []
     async for doc in cursor:
         doc["_id"] = str(doc["_id"])
+        # Dropped so scoping leaves the response contract byte-identical to
+        # what it was before Task 1.5a — /api/shared/jobs is what Task 1.6
+        # builds against. Not a confidentiality measure (it is the caller's
+        # own id, also served by GET /api/auth/me); it just keeps a storage
+        # detail out of an API payload.
+        doc.pop("user_id", None)
         applications.append(doc)
 
     return {"total": total, "applications": applications}
@@ -230,6 +236,7 @@ async def get_application(app_id: str, *, user_id: str) -> Optional[dict]:
         doc = await db.applications.find_one({"_id": ObjectId(app_id), "user_id": user_id})
         if doc:
             doc["_id"] = str(doc["_id"])
+            doc.pop("user_id", None)  # see get_applications: response contract
         return doc
     except Exception:
         return None
@@ -238,11 +245,21 @@ async def get_application(app_id: str, *, user_id: str) -> Optional[dict]:
 async def update_application_status(app_id: str, status: str, *, user_id: str) -> bool:
     """False (→ 404 at the route) when the id belongs to someone else.
 
-    Reports on `matched_count`, not `modified_count`: "the document is mine
-    and I found it" is the question this answers. Re-setting a status to the
-    value it already holds is a successful update of an existing record, not
-    a missing one — and a cross-user attempt still matches nothing, so the
-    404 that protects ownership is unaffected.
+    Reports on `matched_count`, not `modified_count`, because the question
+    behind the route's 404 is "did I find a row this user owns" — not "did
+    anything change".
+
+    The practical difference is narrow, and worth stating precisely so nobody
+    re-litigates it from a wrong premise: this same `$set` always writes a
+    fresh `updated_at`, so an ordinary re-submit of an unchanged status still
+    modifies the document and *both* readings return True. They diverge only
+    when the write is a genuine no-op — same status and same `updated_at`,
+    i.e. a sub-millisecond double submit — where `modified_count` would 404 an
+    application that plainly exists. `matched_count` is the correct reading of
+    the question either way; it is not a fix for a live bug.
+
+    Ownership is unaffected by the choice: a cross-user attempt matches
+    nothing under both.
     """
     db = get_db()
     try:

@@ -120,18 +120,35 @@ def test_list_jobs_returns_only_the_callers_applications(client, users):
 
 def test_list_jobs_response_shape_is_unchanged(client, users):
     """Task 1.6 builds a frontend against these contracts: auth is the only
-    thing this task was allowed to change about them."""
+    thing this task was allowed to change about them.
+
+    Includes the per-application keys, not just the envelope: rows now carry a
+    stored `user_id`, and returning raw documents would have leaked that
+    storage detail into the payload as a new field.
+    """
     alice, _ = users
-    _seed_application(alice)
+    app_id = _seed_application(alice)
 
     body = client.get(JOBS_URL, headers=alice.headers).json()
+    single = client.get(f"{JOBS_URL}/{app_id}", headers=alice.headers).json()
 
     assert set(body) == {"total", "applications"}
+    assert "user_id" not in body["applications"][0]
+    assert "user_id" not in single
+    # The rest of the record still comes back, so the strip is narrow.
+    assert body["applications"][0]["company_name"] == "Acme"
+    assert single["_id"] == app_id
 
 
 def test_a_client_supplied_user_id_cannot_widen_the_scope(client, users):
-    """`user_id` comes from the token and nowhere else. Asking for someone
-    else's — by query string or by body — must change nothing."""
+    """`user_id` comes from the token and nowhere else: naming someone else's
+    in the query string must change nothing.
+
+    Query string only — this is a GET, so there is no body to test. The body
+    direction is closed structurally rather than here: no schema in
+    modules/mail/models/ has a `user_id` field, so there is nothing for a
+    request body to bind to.
+    """
     alice, bob = users
     _seed_application(bob, company_name="BobCo")
     _seed_application(alice, company_name="AliceCo")
