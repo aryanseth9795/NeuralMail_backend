@@ -5,13 +5,17 @@ the behaviour it "should" have. Task 1.3 replaces the Gemini SDK underneath
 this function, changing the shape of text it receives; these tests are the
 regression net that proves that migration didn't change parsing behaviour.
 
-Two things are deliberately documented here rather than "fixed":
+One thing is deliberately documented here rather than "fixed":
   - The function is annotated `-> dict` but a JSON array input returns a
     `list` (see test_clean_json_array_returns_list_not_dict).
-  - When `[` precedes `{` in salvage but the array has no closing `]`, the
-    function raises the ORIGINAL error instead of falling through to try the
-    object salvage, even though a valid `{...}` is present later in the text
-    (see test_unclosed_array_with_valid_object_present_raises_original_error).
+
+A second oddity was pinned here as current behaviour and has since been
+fixed: when `[` preceded `{` in salvage but the array had no closing `]`,
+the function raised the ORIGINAL error instead of falling through to try
+the object salvage, discarding a valid `{...}` present later in the text.
+That test now asserts the fixed behaviour and was renamed accordingly (see
+test_unclosed_array_falls_through_to_object_salvage) — which is a
+characterization test doing exactly its job.
 
 Every test here passes against the unmodified shared/llm.py. See
 .superpowers/sdd/roadmap/task-1.0-report.md for the full write-up of
@@ -157,32 +161,29 @@ def test_object_before_array_takes_object_salvage_branch():
     assert result == {"a": 1}
 
 
-def test_unclosed_array_with_valid_object_present_raises_original_error():
-    """Case 13 -- the bug the brief flags.
+def test_unclosed_array_falls_through_to_object_salvage():
+    """Case 13 -- the bug the brief flagged, now fixed.
 
-    Input has '[' before '{', so the array-salvage `if` branch is entered
+    Input has '[' before '{', so the array-salvage branch is entered
     (start_idx != -1 and start_idx < start_obj_idx). Inside it, end_idx =
     text.rfind(']') is -1 because there's no closing ']' anywhere in the
     text, so the nested `if end_idx != -1` is False and nothing is returned.
 
-    Because this is an if/elif chain (not two independent ifs), the `elif
-    start_obj_idx != -1` for object salvage is SKIPPED entirely -- it never
-    even gets evaluated, despite a complete, valid '{"a":1}' being present
-    later in the same text. Control falls through to `raise e`, re-raising
-    the JSONDecodeError from the very first json.loads(text) attempt on the
-    whole raw string.
+    This USED to be an if/elif chain, which meant the object-salvage branch
+    was skipped entirely -- never even evaluated -- and the original
+    (unhelpful, position 0) JSONDecodeError from the whole raw string was
+    re-raised, silently discarding the complete, valid '{"a":1}' sitting
+    later in the same text. One stray unmatched bracket in model prose
+    defeated object salvage completely.
 
-    Net effect: a valid, extractable object is silently discarded and the
-    original (unhelpful, position 0) parse error is what the caller sees.
-    Pinned here as current behaviour, not fixed.
+    The two salvage attempts are now independent, so a failed array salvage
+    falls through to the object salvage instead of aborting. The original
+    error is re-raised only when BOTH attempts fail (see
+    test_unparseable_input_raises_json_decode_error, still red-lining that
+    path).
     """
     text = 'prefix [1,2,3 then {"a":1} end'
-    with pytest.raises(json.JSONDecodeError) as exc_info:
-        _parse_json_response(text)
-    # This is the ORIGINAL error from parsing the whole raw string, not a
-    # new error about the array or object substrings.
-    assert exc_info.value.msg == "Expecting value"
-    assert exc_info.value.pos == 0
+    assert _parse_json_response(text) == {"a": 1}
 
 
 # ---------------------------------------------------------------------------

@@ -111,13 +111,23 @@ def _parse_json_response(text: str) -> dict:
     try:
         return json.loads(text)
     except json.JSONDecodeError as e:
+        # Two independent salvage attempts, not an if/elif chain. They used to
+        # be chained, which meant a single unmatched '[' anywhere before the
+        # object — one stray bracket in the model's prose, e.g.
+        # 'Options [a, b and the result is {"role":"dev"}' — entered the array
+        # branch, found no closing ']', returned nothing, and skipped the
+        # object branch entirely, discarding a perfectly good {...}.
+        # Whichever marker comes first is still tried first, so inputs where
+        # both salvages could succeed keep their existing winner. The original
+        # error is re-raised only when both attempts fail.
         start_idx = text.find('[')
         start_obj_idx = text.find('{')
+
         if start_idx != -1 and (start_obj_idx == -1 or start_idx < start_obj_idx):
             end_idx = text.rfind(']')
             if end_idx != -1:
                 return json.loads(text[start_idx:end_idx + 1])
-        elif start_obj_idx != -1:
+        if start_obj_idx != -1:
             end_idx = text.rfind('}')
             if end_idx != -1:
                 return json.loads(text[start_obj_idx:end_idx + 1])
