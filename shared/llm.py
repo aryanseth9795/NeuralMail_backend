@@ -11,8 +11,18 @@ would set the global key and user B's already-in-flight request would then bill
 its work to A's key. Under asyncio the two interleave at every `await`. That bug
 is not fixable inside `google-generativeai` — the key is module-level by design —
 so this module now uses `google-genai`, whose `genai.Client(api_key=...)` binds
-the key to a single client object built fresh per call. There is no module-level
-client and no global configuration step anywhere in this file.
+the key to a single client object.
+
+`_build_client()` below *is* cached (`functools.lru_cache`, added in the Phase 1
+final-review fix wave — constructing a real client costs ~473ms of blocking CPU,
+almost entirely `ssl.create_default_context()` re-parsing the CA bundle from
+disk) — there is a module-level cache of client objects, keyed exactly on the
+API key. That is a different shape of state from the `genai.configure()` bug
+above: this is many independent cache entries addressed by exact key match,
+never one mutable "current key" slot two different callers can stomp on. See
+`_build_client`'s own docstring for the full reasoning and the accepted
+trade-off (a decrypted key now lives in memory for as long as its cache entry
+does, not just for one call).
 
 Layering: this module is pure infrastructure. It may import `shared.config` and
 `shared.rate_limiter` and nothing from `modules.*`. Resolving *which* key a
@@ -26,10 +36,12 @@ Note on `google-generativeai`: it is deliberately still a dependency. ChromaDB's
 it internally. Nothing in *this* file uses it any more. Phase 1.4 removes it.
 """
 
+import asyncio
 import json
 import re
 import base64
 import logging
+from functools import lru_cache
 from typing import List, Optional
 
 from google import genai
@@ -40,17 +52,60 @@ from shared.rate_limiter import get_limiter
 
 logger = logging.getLogger(__name__)
 
+# Bound on how many distinct API keys' clients stay resident at once. LRU:
+# the least-recently-used key's client (and, transitively, the key string
+# itself) is evicted once a 257th distinct key shows up in one process's
+# lifetime. This does not bound *how long* a given key can stay cached — an
+# actively-used key can live in this cache indefinitely — see the caching
+# rationale on _build_client below for why that's an accepted trade-off here.
+_CLIENT_CACHE_SIZE = 256
 
+
+@lru_cache(maxsize=_CLIENT_CACHE_SIZE)
 def _build_client(api_key: str) -> genai.Client:
-    """Build a Gemini client bound to this one call's API key.
+    """Build (or, on a cache hit, reuse) a Gemini client bound to this one
+    call's API key.
 
-    Deliberately *not* cached and deliberately not module-level: the whole point
-    of the migration is that the key travels with the client object rather than
-    living in shared process state, so two concurrent requests with different
-    keys can never see each other's.
+    Cached, keyed on the API key itself — deliberately, not carelessly.
+    `genai.Client.__init__` costs ~473ms of blocking CPU (it builds two
+    independent `ssl.SSLContext`s — one for httpx, one for websockets — each
+    re-parsing the CA bundle off disk; that's ~99.6% of construction cost),
+    and this function is called at every LLM entry point in this module,
+    including batch call sites (e.g. reapply.py's 5-way concurrent redraft)
+    that construct one client per call *for the same user's key*. Caching
+    collapses that to one real construction per distinct key.
+
+    Why keying on the secret itself is safe, not just convenient: the cache
+    key *is* the API key, so `_build_client(key_a)` and `_build_client(key_b)`
+    can never collide or return each other's client for `key_a != key_b` —
+    a client is only ever handed back to a caller that already presented the
+    exact key it was built from. This is a different shape of state from the
+    bug this migration removed (`genai.configure()` mutating one process-wide
+    "current key" that every concurrent caller shared regardless of which
+    key it asked for) — this cache holds many independent entries, addressed
+    by exact key match, never a single mutable slot two different callers
+    can stomp on. Two concurrent calls with different keys still get two
+    independent client objects; see tests/test_llm_client_isolation.py.
+
+    The accepted trade-off: a decrypted API key now lives in process memory
+    for as long as its cache entry survives (bounded by
+    `_CLIENT_CACHE_SIZE` LRU eviction, or a process restart) rather than
+    only for the duration of one call. That is a real increase in how long a
+    revoked/rotated key's plaintext can linger in memory versus the
+    uncached, build-fresh-every-call version. It was accepted here rather
+    than falling back to `await asyncio.to_thread(_build_client, api_key)`
+    (uncached, off-thread-but-still-473ms-every-call) because (a) the
+    isolation property that matters — no cross-user reuse — holds by
+    construction regardless of caching, and (b) the batch-redraft call
+    pattern above means the uncached fallback still wastes ~473ms per extra
+    call for a key already seen this process. Call sites still dispatch
+    this through `asyncio.to_thread` (see e.g. generate_text below) so a
+    *miss* — a never-before-seen key — still can't block the event loop.
 
     An empty key raises here rather than reaching the API, which would otherwise
-    fail with an opaque 400 from the provider several frames later.
+    fail with an opaque 400 from the provider several frames later. (A raised
+    call is never memoized by lru_cache, so this check re-runs on every
+    empty-key call rather than being cached as a "valid" result.)
     """
     if not api_key:
         raise ValueError(
@@ -185,7 +240,13 @@ def _parse_json_response(text: str) -> dict:
 
 async def segment_jobs(api_key: str, images_b64: List[str], segmentation_prompt: str) -> List[dict]:
     """Identify and segment individual job postings from multiple images/pages."""
-    client = _build_client(api_key)
+    # Dispatched through to_thread even though _build_client is cached: a
+    # cache *hit* is a near-instant dict lookup, but a cache *miss* (a key
+    # this process hasn't seen, or one evicted since) still pays the full
+    # ~473ms genai.Client() construction cost — see _build_client's
+    # docstring. Running that synchronously here would put exactly the same
+    # blocking-CPU-on-the-event-loop problem back for every new key.
+    client = await asyncio.to_thread(_build_client, api_key)
     limiter = _get_limiter_instance()
     settings = get_shared_settings()
 
@@ -219,7 +280,13 @@ async def extract_job_unified(
     api_key: str, text: Optional[str], images_b64: List[str], extraction_prompt: str
 ) -> dict:
     """Extract structured job info from text and/or screenshots."""
-    client = _build_client(api_key)
+    # Dispatched through to_thread even though _build_client is cached: a
+    # cache *hit* is a near-instant dict lookup, but a cache *miss* (a key
+    # this process hasn't seen, or one evicted since) still pays the full
+    # ~473ms genai.Client() construction cost — see _build_client's
+    # docstring. Running that synchronously here would put exactly the same
+    # blocking-CPU-on-the-event-loop problem back for every new key.
+    client = await asyncio.to_thread(_build_client, api_key)
     limiter = _get_limiter_instance()
     settings = get_shared_settings()
 
@@ -246,7 +313,13 @@ async def extract_job_unified(
 
 async def generate_text(api_key: str, prompt: str, temperature: float = 0.4) -> dict:
     """Generate structured JSON output from a text prompt."""
-    client = _build_client(api_key)
+    # Dispatched through to_thread even though _build_client is cached: a
+    # cache *hit* is a near-instant dict lookup, but a cache *miss* (a key
+    # this process hasn't seen, or one evicted since) still pays the full
+    # ~473ms genai.Client() construction cost — see _build_client's
+    # docstring. Running that synchronously here would put exactly the same
+    # blocking-CPU-on-the-event-loop problem back for every new key.
+    client = await asyncio.to_thread(_build_client, api_key)
     limiter = _get_limiter_instance()
     settings = get_shared_settings()
 
@@ -277,7 +350,13 @@ async def generate_text_safe(
 
 async def embed_text(api_key: str, text: str) -> List[float]:
     """Generate text embedding using Gemini embedding model."""
-    client = _build_client(api_key)
+    # Dispatched through to_thread even though _build_client is cached: a
+    # cache *hit* is a near-instant dict lookup, but a cache *miss* (a key
+    # this process hasn't seen, or one evicted since) still pays the full
+    # ~473ms genai.Client() construction cost — see _build_client's
+    # docstring. Running that synchronously here would put exactly the same
+    # blocking-CPU-on-the-event-loop problem back for every new key.
+    client = await asyncio.to_thread(_build_client, api_key)
     limiter = _get_limiter_instance()
     settings = get_shared_settings()
 
@@ -303,7 +382,13 @@ async def embed_text(api_key: str, text: str) -> List[float]:
 
 async def embed_texts(api_key: str, texts: List[str]) -> List[List[float]]:
     """Generate embeddings for multiple texts (batch)."""
-    client = _build_client(api_key)
+    # Dispatched through to_thread even though _build_client is cached: a
+    # cache *hit* is a near-instant dict lookup, but a cache *miss* (a key
+    # this process hasn't seen, or one evicted since) still pays the full
+    # ~473ms genai.Client() construction cost — see _build_client's
+    # docstring. Running that synchronously here would put exactly the same
+    # blocking-CPU-on-the-event-loop problem back for every new key.
+    client = await asyncio.to_thread(_build_client, api_key)
     limiter = _get_limiter_instance()
     settings = get_shared_settings()
 

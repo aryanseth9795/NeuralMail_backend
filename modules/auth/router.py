@@ -5,6 +5,7 @@ Scope boundary (Task 1.1): this module is the lock, not the doors — no
 existing router gets Depends(get_current_user) here. That's Task 1.5.
 """
 
+import asyncio
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -30,6 +31,19 @@ _INVALID_CREDENTIALS_DETAIL = "Invalid email or password"
 # this when the email lookup misses, so an unknown-email login does the same
 # bcrypt work (and takes the same time) as a wrong-password login — timing
 # must not tell an attacker which half was wrong.
+#
+# Deliberately computed here, synchronously, at import time rather than
+# lazily on first use: a lazy "compute off-thread on first call" version
+# would itself break the timing-parity property it exists to protect — the
+# very first unknown-email login in the process's life would pay hash+verify
+# (~420ms) while every subsequent one, and every wrong-password login
+# against a real user, pays only verify (~210ms). That's a timing side
+# channel this code didn't have before. Module import happens before
+# uvicorn's event loop starts serving any request (and before pytest
+# collection runs any coroutine), so this one-time ~210ms cost is paid
+# before there is any request — real or test — for it to block. It is not
+# part of the per-request blocking this fix wave addresses; only the
+# request-path bcrypt calls below are.
 _DUMMY_HASH = service.hash_password("dummy-password-used-for-timing-only-not-a-real-account")
 
 
@@ -50,7 +64,7 @@ async def register(request: RegisterRequest):
     if existing is not None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email already registered")
 
-    password_hash = service.hash_password(request.password)
+    password_hash = await asyncio.to_thread(service.hash_password, request.password)
     try:
         user = await store.create_user(request.email, password_hash)
     except store.EmailAlreadyExistsError:
@@ -65,10 +79,11 @@ async def register(request: RegisterRequest):
 async def login(request: LoginRequest):
     user = await store.get_user_by_email(request.email)
     if user is None:
-        service.verify_password(request.password, _DUMMY_HASH)  # timing parity, result discarded
+        # timing parity, result discarded
+        await asyncio.to_thread(service.verify_password, request.password, _DUMMY_HASH)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=_INVALID_CREDENTIALS_DETAIL)
 
-    if not service.verify_password(request.password, user["password_hash"]):
+    if not await asyncio.to_thread(service.verify_password, request.password, user["password_hash"]):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=_INVALID_CREDENTIALS_DETAIL)
 
     return _token_pair(str(user["_id"]))
