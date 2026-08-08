@@ -8,6 +8,7 @@ flow without a running MongoDB.
 """
 
 import asyncio
+import logging
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -17,6 +18,8 @@ from pymongo.errors import DuplicateKeyError
 
 from modules.auth.models import UserSettings
 from shared.mongodb import get_db
+
+logger = logging.getLogger(__name__)
 
 # Bound on how long ensure_indexes() will wait for Mongo during startup.
 # shared/mongodb.py's client is created with no serverSelectionTimeoutMS,
@@ -32,6 +35,33 @@ class EmailAlreadyExistsError(Exception):
     and the insert — a race, not the common case)."""
 
 
+# Outcome of the most recent ensure_indexes() call, queryable via
+# index_status() below. `None` until ensure_indexes() has run at least once.
+# This exists because a 5s bound (see _INDEX_CREATION_TIMEOUT_SECONDS's own
+# comment for why 5s, specifically, is correct) can plausibly be missed on a
+# real cold start — Render + Atlas M0 doing SRV DNS + TLS + SCRAM auth in one
+# shot — and until now that failure was observable only by reading stdout at
+# the exact moment it happened. Without the index, register()'s
+# DuplicateKeyError -> EmailAlreadyExistsError translation (store.py's
+# create_user) never fires, so two concurrent registrations for the same
+# email can both succeed silently. Recording the outcome here — rather than
+# just logging it — is what makes that state queryable after the fact (a
+# future readiness check, an admin endpoint, a startup assertion in a
+# stricter environment) instead of only ever having existed in a log line
+# that scrolled past. Building that consumer (e.g. /api/health) is Task 2.2,
+# not this fix — this only makes the fact available to query.
+_index_status: dict = {"ready": None, "error": None}
+
+
+def index_status() -> dict:
+    """The outcome of the most recent ensure_indexes() call:
+    `{"ready": True}` if the unique users.email index is confirmed present,
+    `{"ready": False, "error": "<message>"}` if the last attempt failed
+    (timed out or raised), or `{"ready": None, "error": None}` if
+    ensure_indexes() has not run yet. Never raises."""
+    return dict(_index_status)
+
+
 async def ensure_indexes() -> None:
     """Create the unique index on users.email.
 
@@ -39,7 +69,10 @@ async def ensure_indexes() -> None:
     same shape) and must never crash app startup, or stall it for long: if
     Mongo is unreachable (e.g. localhost while the owner migrates to
     Atlas), this must fail fast rather than block every boot for PyMongo's
-    default 30s server-selection timeout. Log and continue.
+    default 30s server-selection timeout. Never retried automatically — logs
+    the failure (at ERROR, not swallowed into a bare print()) and records it
+    in module state via index_status() so the outcome survives past the
+    moment it happened, then lets the app continue booting.
     """
     try:
         db = get_db()
@@ -48,7 +81,12 @@ async def ensure_indexes() -> None:
             timeout=_INDEX_CREATION_TIMEOUT_SECONDS,
         )
     except Exception as e:
-        print(f"Warning: could not ensure users.email index: {e}")
+        logger.error("Could not ensure users.email unique index: %s", e, exc_info=True)
+        _index_status["ready"] = False
+        _index_status["error"] = str(e)
+    else:
+        _index_status["ready"] = True
+        _index_status["error"] = None
 
 
 def _reattach_utc(doc: Optional[dict]) -> Optional[dict]:
