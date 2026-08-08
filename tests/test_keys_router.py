@@ -408,7 +408,14 @@ def test_get_keys_undecryptable_stored_value_renders_sentinel_not_500(client, fa
 
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["gemini_configured"] is True
+    # An undecryptable key is NOT usable — `configured` must be False even
+    # though there's a (sentinel, human-readable) display string. Before
+    # this fix, `*_configured` was computed as `*_masked is not None`, which
+    # made an unusable key report as configured; `gemini_status` is the
+    # tri-state that keeps "never set" and "set but broken" distinguishable
+    # for a caller (e.g. a settings-page badge) that needs both.
+    assert body["gemini_configured"] is False
+    assert body["gemini_status"] == "unreadable"
     assert body["gemini_api_key"] == keys_service.UNDECRYPTABLE_DISPLAY_VALUE
 
 
@@ -427,7 +434,12 @@ def test_put_partial_update_succeeds_even_when_sibling_stored_key_is_undecryptab
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["resend_configured"] is True
-    assert body["gemini_configured"] is True
+    assert body["resend_status"] == "ok"
+    # The sibling gemini key is stored but undecryptable — not usable, so
+    # `gemini_configured` must be False even though the write to
+    # resend_api_key succeeded and the sentinel display string is present.
+    assert body["gemini_configured"] is False
+    assert body["gemini_status"] == "unreadable"
     assert body["gemini_api_key"] == keys_service.UNDECRYPTABLE_DISPLAY_VALUE
 
     # The write that *did* succeed is actually persisted, not swallowed by
@@ -476,8 +488,10 @@ def test_get_keys_defaults_to_not_configured(client):
     assert body == {
         "gemini_api_key": None,
         "gemini_configured": False,
+        "gemini_status": "unset",
         "resend_api_key": None,
         "resend_configured": False,
+        "resend_status": "unset",
         "sender_email": None,
         "reply_to_email": None,
     }

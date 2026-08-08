@@ -7,9 +7,18 @@ service.py's purity rule so schemas can be unit tested without a DB.
 """
 
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, EmailStr, field_validator
+
+# Tri-state machine-readable signal for one provider key field.
+#   "unset"      - never configured; nothing stored.
+#   "ok"         - stored (or just-validated) and decrypts fine; usable.
+#   "unreadable" - a value is stored but cannot be decrypted under the
+#                  current ENCRYPTION_KEY (rotation, env mixup, a legacy
+#                  plaintext value) — recoverable via a fresh PUT, but NOT
+#                  usable right now.
+KeyStatus = Literal["unset", "ok", "unreadable"]
 
 # bcrypt 5.x raises ValueError for passwords over 72 *bytes* (not
 # characters). Reject here, at the schema boundary, so hash_password() /
@@ -22,7 +31,7 @@ _MIN_PASSWORD_LENGTH = 8
 
 def _check_password_bytes(password: str) -> str:
     if len(password.encode("utf-8")) > _MAX_PASSWORD_BYTES:
-        raise ValueError(f"password must be at most {_MAX_PASSWORD_BYTES} bytes (UTF-8 encoded)")
+        raise ValueError(f"Password must be at most {_MAX_PASSWORD_BYTES} bytes (UTF-8 encoded)")
     return password
 
 
@@ -107,12 +116,26 @@ class KeysResponse(BaseModel):
     modules.auth.keys_service.mask_key) or None if never configured —
     this model is never constructed from a plaintext key, by construction
     of the router code that builds it. Emails are returned in full; they
-    aren't secrets."""
+    aren't secrets.
+
+    `*_configured` is the machine-readable "can this be used right now?"
+    signal — it is False for both "never set" and "stored but undecryptable"
+    (see `*_status`, and keys_service.KeyUndecryptable). It used to be true
+    for an undecryptable key too (computed as `*_masked is not None`, and
+    the undecryptable sentinel string is non-None) — that was an actively
+    wrong answer to "can this user draft?" for any code branching on it, and
+    is what `*_status` exists to disambiguate: `*_configured` collapses to a
+    plain usable/not-usable bool for simple callers, `*_status` keeps the
+    distinction between "never set" and "set but broken" for callers (e.g. a
+    settings-page badge) that need to render those two states differently.
+    """
 
     gemini_api_key: Optional[str] = None
     gemini_configured: bool = False
+    gemini_status: KeyStatus = "unset"
     resend_api_key: Optional[str] = None
     resend_configured: bool = False
+    resend_status: KeyStatus = "unset"
     sender_email: Optional[str] = None
     reply_to_email: Optional[str] = None
 

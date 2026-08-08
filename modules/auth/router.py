@@ -115,8 +115,11 @@ async def me(current_user: dict = Depends(get_current_user)):
 # ── Per-user provider keys (Task 1.2) ──
 
 
-def _masked_field(stored_settings: dict, plaintext_overrides: dict, field: str) -> Optional[str]:
-    """The masked display value for one key field.
+def _masked_field(
+    stored_settings: dict, plaintext_overrides: dict, field: str
+) -> tuple[Optional[str], str]:
+    """The masked display value *and* machine-readable status for one key
+    field, as `(display_value, status)`.
 
     Prefers a value just validated in *this* request — it's already
     plaintext in memory (we just used it to call the provider), so there's
@@ -126,36 +129,44 @@ def _masked_field(stored_settings: dict, plaintext_overrides: dict, field: str) 
     to keys_service.mask_key() — it's never assigned to anything this
     function (or its caller) returns or logs.
 
-    Returns None if the field has never been configured. Returns
-    keys_service.UNDECRYPTABLE_DISPLAY_VALUE — never raises, never 500s —
-    if a value is stored but can't be decrypted under the current
-    ENCRYPTION_KEY: that's a recoverable state (overwrite it with a fresh
-    PUT), not grounds for taking the whole request down. This matters for
-    PUT specifically, not just GET: a partial update that successfully
-    validates and writes field A must not 500 while rendering the response
-    just because sibling field B happens to be undecryptable — the write
-    that succeeded must not be reported as a failure.
+    `status` is one of "unset" / "ok" / "unreadable" (see
+    modules.auth.models.KeyStatus). `display_value` is None with status
+    "unset" if the field has never been configured, or
+    keys_service.UNDECRYPTABLE_DISPLAY_VALUE with status "unreadable" —
+    never raises, never 500s — if a value is stored but can't be decrypted
+    under the current ENCRYPTION_KEY: that's a recoverable state (overwrite
+    it with a fresh PUT), not grounds for taking the whole request down, and
+    not grounds for reporting it as usable either — the caller must not
+    treat "unreadable" as "ok" just because there's a non-None string to
+    show (see KeysResponse's docstring for why `*_configured` and
+    `*_status` both exist). This matters for PUT specifically, not just
+    GET: a partial update that successfully validates and writes field A
+    must not 500 while rendering the response just because sibling field B
+    happens to be undecryptable — the write that succeeded must not be
+    reported as a failure.
     """
     if field in plaintext_overrides:
-        return keys_service.mask_key(plaintext_overrides[field])
+        return keys_service.mask_key(plaintext_overrides[field]), "ok"
     try:
         plaintext = keys_service.get_user_key({"settings": stored_settings}, field)
     except keys_service.KeyNotConfigured:
-        return None
+        return None, "unset"
     except keys_service.KeyUndecryptable:
-        return keys_service.UNDECRYPTABLE_DISPLAY_VALUE
-    return keys_service.mask_key(plaintext)
+        return keys_service.UNDECRYPTABLE_DISPLAY_VALUE, "unreadable"
+    return keys_service.mask_key(plaintext), "ok"
 
 
 def _to_keys_response(stored_settings: dict, plaintext_overrides: Optional[dict] = None) -> KeysResponse:
     plaintext_overrides = plaintext_overrides or {}
-    gemini_masked = _masked_field(stored_settings, plaintext_overrides, "gemini_api_key")
-    resend_masked = _masked_field(stored_settings, plaintext_overrides, "resend_api_key")
+    gemini_masked, gemini_status = _masked_field(stored_settings, plaintext_overrides, "gemini_api_key")
+    resend_masked, resend_status = _masked_field(stored_settings, plaintext_overrides, "resend_api_key")
     return KeysResponse(
         gemini_api_key=gemini_masked,
-        gemini_configured=gemini_masked is not None,
+        gemini_configured=gemini_status == "ok",
+        gemini_status=gemini_status,
         resend_api_key=resend_masked,
-        resend_configured=resend_masked is not None,
+        resend_configured=resend_status == "ok",
+        resend_status=resend_status,
         sender_email=stored_settings.get("sender_email"),
         reply_to_email=stored_settings.get("reply_to_email"),
     )
