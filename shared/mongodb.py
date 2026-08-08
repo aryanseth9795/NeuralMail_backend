@@ -107,15 +107,24 @@ async def ensure_indexes() -> None:
     """
     try:
         db = get_db()
-        await asyncio.wait_for(
+        # return_exceptions: a bare gather propagates the first failure and
+        # leaves its sibling running, which on an unreachable Mongo means a
+        # "Task exception was never retrieved" warning at every boot. Collect
+        # both outcomes and log them instead.
+        results = await asyncio.wait_for(
             asyncio.gather(
                 db.applications.create_index([("user_id", 1), ("applied_at", -1)]),
                 db.applications.create_index([("user_id", 1), ("status", 1)]),
+                return_exceptions=True,
             ),
             timeout=_INDEX_CREATION_TIMEOUT_SECONDS,
         )
     except Exception as e:
         logger.error("Could not ensure applications indexes: %s", e, exc_info=True)
+    else:
+        for result in results:
+            if isinstance(result, BaseException):
+                logger.error("Could not ensure an applications index: %s", result, exc_info=result)
 
 
 # ── NeuralMailer: Batch storage (HITL review) ──

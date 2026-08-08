@@ -110,7 +110,12 @@ FILTER_VARIANTS: list[tuple[str, dict]] = [
 
 
 def _discovered_functions() -> set[str]:
-    """Every public async function defined in shared.mongodb itself."""
+    """Every public async function defined in shared.mongodb itself.
+
+    Async, because Motor's API is: a synchronous data-access function in this
+    module could not await a collection call, so there is nothing for a sync
+    helper to leave unscoped. `get_db` is sync and therefore not discovered.
+    """
     return {
         name
         for name, obj in inspect.getmembers(mongodb, inspect.iscoroutinefunction)
