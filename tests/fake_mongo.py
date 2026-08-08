@@ -1,0 +1,313 @@
+"""In-memory stand-in for the Motor database `shared.mongodb.get_db()` returns.
+
+Not a test module (pytest won't collect it) — a helper shared by
+test_mongodb_scoping.py and test_jobs_isolation.py. It does two jobs, and
+deliberately does them in one object:
+
+1. It **records** every operation (collection, kind, filter / inserted
+   document / aggregate pipeline) so the systematic scoping test can assert
+   the invariant this task exists to protect — every query filters on
+   `user_id`, every insert stamps it — with no MongoDB anywhere.
+2. It **actually evaluates** those filters against stored documents, so the
+   two-user isolation test can drive the real HTTP routes end to end and
+   observe that user A genuinely cannot reach user B's rows. A pure recorder
+   would happily pass even with the `user_id` filter deleted, because nothing
+   would be doing the filtering; a pure matcher couldn't prove a *new*
+   function scopes its query. Both halves are needed.
+
+Query support is exactly the subset shared/mongodb.py and modules/auth/store.py
+use: equality, `$gte` / `$lte` / `$regex` / `$options` / `$exists`, `$or`,
+`sort`/`skip`/`limit`, and `$match` / `$group` / `$sort` aggregate stages.
+Anything else raises `UnsupportedQuery` rather than being ignored — a fake
+that silently skips an operator it doesn't understand is a fake that turns
+scoping tests green for the wrong reason.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Optional
+
+from bson import ObjectId
+
+
+class UnsupportedQuery(Exception):
+    """The fake was handed a query operator it does not implement. Raised
+    loudly on purpose: silently treating an unknown operator as "matches
+    everything" (or "matches nothing") would make a test's result meaningless."""
+
+
+# ── Query evaluation ──
+
+
+def _comparable(value: Any) -> Any:
+    """Model MongoDB's own comparison semantics for datetimes.
+
+    BSON stores a datetime as a UTC instant with no zone, and the server
+    compares instants — so a naive datetime in a query (which
+    modules/mail/routers/reapply.py produces, via datetime.strptime) and an
+    aware one in a document (which shared/mongodb.py writes, via
+    datetime.now(timezone.utc)) compare fine against a real Mongo, while
+    comparing them directly in Python raises TypeError. Treat naive as UTC so
+    this fake agrees with the database it stands in for, rather than failing
+    tests over a client-side artifact.
+
+    (The underlying naive/aware mismatch is real and already logged: the
+    shared Motor client is built without tz_aware=True, so datetimes read back
+    from every collection here come back naive. Out of scope for Task 1.5a.)
+    """
+    if isinstance(value, datetime) and value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
+
+
+def _match_value(actual: Any, condition: Any) -> bool:
+    if isinstance(condition, dict) and any(k.startswith("$") for k in condition):
+        for op, operand in condition.items():
+            if op == "$options":
+                continue  # consumed by $regex below
+            elif op == "$gte":
+                if actual is None or not _comparable(actual) >= _comparable(operand):
+                    return False
+            elif op == "$lte":
+                if actual is None or not _comparable(actual) <= _comparable(operand):
+                    return False
+            elif op == "$regex":
+                flags = re.IGNORECASE if "i" in (condition.get("$options") or "") else 0
+                if actual is None or re.search(operand, str(actual), flags) is None:
+                    return False
+            elif op == "$exists":
+                if (actual is not None) != bool(operand):
+                    return False
+            else:
+                raise UnsupportedQuery(f"query operator {op!r} is not implemented by the fake")
+        return True
+    return actual == condition
+
+
+def _match(doc: dict, query: dict) -> bool:
+    """Top-level keys are ANDed, which is what makes the `user_id` filter
+    actually restrictive here — exactly as MongoDB treats them."""
+    for key, condition in query.items():
+        if key == "$or":
+            if not any(_match(doc, sub) for sub in condition):
+                return False
+        elif key.startswith("$"):
+            raise UnsupportedQuery(f"top-level operator {key!r} is not implemented by the fake")
+        elif not _match_value(doc.get(key), condition):
+            return False
+    return True
+
+
+def _sort_key(field_name: str):
+    # None sorts last in either direction rather than raising when a document
+    # is missing the sort field entirely; _comparable keeps a mix of naive and
+    # aware datetimes sortable, for the same reason it keeps them comparable.
+    return lambda doc: (doc.get(field_name) is None, _comparable(doc.get(field_name)))
+
+
+# ── Result objects (the attributes shared/mongodb.py reads) ──
+
+
+@dataclass
+class InsertOneResult:
+    inserted_id: Any
+
+
+@dataclass
+class UpdateResult:
+    matched_count: int
+    modified_count: int
+
+
+@dataclass
+class DeleteResult:
+    deleted_count: int
+
+
+@dataclass
+class Operation:
+    """One recorded database call."""
+
+    collection: str
+    kind: str
+    filter: Optional[dict] = None
+    document: Optional[dict] = None
+    pipeline: Optional[list] = None
+
+
+class _AsyncIterator:
+    def __init__(self, docs):
+        self._it = iter(docs)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        try:
+            return next(self._it)
+        except StopIteration:
+            raise StopAsyncIteration
+
+
+class _Cursor:
+    """What `collection.find(...)` returns: chainable sort/skip/limit, then
+    async iteration — the same shape Motor's cursor exposes."""
+
+    def __init__(self, docs):
+        self._docs = list(docs)
+        self._skip = 0
+        self._limit: Optional[int] = None
+
+    def sort(self, key: str, direction: int = 1):
+        self._docs.sort(key=_sort_key(key), reverse=direction < 0)
+        return self
+
+    def skip(self, n: int):
+        self._skip = n
+        return self
+
+    def limit(self, n: int):
+        self._limit = n
+        return self
+
+    def __aiter__(self):
+        docs = self._docs[self._skip:]
+        if self._limit is not None:
+            docs = docs[: self._limit]
+        return _AsyncIterator(docs)
+
+
+class FakeCollection:
+    def __init__(self, name: str, database: "FakeDatabase"):
+        self.name = name
+        self._database = database
+        self.documents: list[dict] = []
+
+    async def insert_one(self, document: dict):
+        doc = dict(document)
+        if "_id" not in doc:
+            doc["_id"] = ObjectId()
+        self._database._record(Operation(self.name, "insert_one", document=doc))
+        self.documents.append(doc)
+        return InsertOneResult(doc["_id"])
+
+    async def find_one(self, filter: dict):
+        self._database._record(Operation(self.name, "find_one", filter=filter))
+        for doc in self.documents:
+            if _match(doc, filter):
+                return dict(doc)
+        return None
+
+    def find(self, filter: dict):
+        self._database._record(Operation(self.name, "find", filter=filter))
+        return _Cursor(dict(d) for d in self.documents if _match(d, filter))
+
+    async def count_documents(self, filter: dict) -> int:
+        self._database._record(Operation(self.name, "count_documents", filter=filter))
+        return sum(1 for d in self.documents if _match(d, filter))
+
+    async def update_one(self, filter: dict, update: dict):
+        self._database._record(Operation(self.name, "update_one", filter=filter))
+        unsupported = set(update) - {"$set"}
+        if unsupported:
+            raise UnsupportedQuery(f"update operators {sorted(unsupported)} are not implemented")
+        changes = update.get("$set") or {}
+        for doc in self.documents:
+            if _match(doc, filter):
+                modified = any(doc.get(k) != v for k, v in changes.items())
+                doc.update(changes)
+                return UpdateResult(matched_count=1, modified_count=1 if modified else 0)
+        return UpdateResult(matched_count=0, modified_count=0)
+
+    async def delete_one(self, filter: dict):
+        self._database._record(Operation(self.name, "delete_one", filter=filter))
+        for index, doc in enumerate(self.documents):
+            if _match(doc, filter):
+                del self.documents[index]
+                return DeleteResult(deleted_count=1)
+        return DeleteResult(deleted_count=0)
+
+    def aggregate(self, pipeline: list):
+        self._database._record(Operation(self.name, "aggregate", pipeline=pipeline))
+        docs = [dict(d) for d in self.documents]
+        for stage in pipeline:
+            if len(stage) != 1:
+                raise UnsupportedQuery(f"aggregate stage {stage!r} must have exactly one operator")
+            (op, spec), = stage.items()
+            if op == "$match":
+                docs = [d for d in docs if _match(d, spec)]
+            elif op == "$group":
+                docs = _group(docs, spec)
+            elif op == "$sort":
+                for name, direction in reversed(list(spec.items())):
+                    docs.sort(key=_sort_key(name), reverse=direction < 0)
+            else:
+                raise UnsupportedQuery(f"aggregate stage {op!r} is not implemented by the fake")
+        return _AsyncIterator(docs)
+
+
+def _group(docs: list[dict], spec: dict) -> list[dict]:
+    key_expression = spec.get("_id")
+    if not (isinstance(key_expression, str) and key_expression.startswith("$")):
+        raise UnsupportedQuery(f"$group _id {key_expression!r} is not implemented by the fake")
+    key_field = key_expression[1:]
+    buckets: dict = {}
+    for doc in docs:
+        key = doc.get(key_field)
+        bucket = buckets.setdefault(key, {"_id": key})
+        for output, accumulator in spec.items():
+            if output == "_id":
+                continue
+            if accumulator != {"$sum": 1}:
+                raise UnsupportedQuery(
+                    f"$group accumulator {accumulator!r} is not implemented by the fake"
+                )
+            bucket[output] = bucket.get(output, 0) + 1
+    return list(buckets.values())
+
+
+@dataclass
+class FakeDatabase:
+    """Attribute access mints collections on demand (`db.applications`,
+    `db.batches`, `db.users`, ...), matching how shared/mongodb.py reaches
+    them."""
+
+    operations: list[Operation] = field(default_factory=list)
+    _collections: dict = field(default_factory=dict)
+
+    def _record(self, operation: Operation) -> None:
+        self.operations.append(operation)
+
+    def collection(self, name: str) -> FakeCollection:
+        if name not in self._collections:
+            self._collections[name] = FakeCollection(name, self)
+        return self._collections[name]
+
+    def __getattr__(self, name: str) -> FakeCollection:
+        # Only reached for names not already set on the instance/class, so
+        # `operations`, `_collections` and the methods above are unaffected.
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return self.collection(name)
+
+
+def install_fake_db(monkeypatch, *extra_modules) -> FakeDatabase:
+    """Point `shared.mongodb.get_db` (and any module that imported `get_db`
+    by value) at a fresh FakeDatabase.
+
+    `extra_modules` exists because of a real gotcha: `modules/auth/store.py`
+    does `from shared.mongodb import get_db`, which binds the *function
+    object* into that module's namespace at import time. Patching
+    `shared.mongodb.get_db` alone would leave the auth store still talking to
+    the real Motor client. Pass any such module here.
+    """
+    from shared import mongodb
+
+    fake = FakeDatabase()
+    monkeypatch.setattr(mongodb, "get_db", lambda: fake)
+    for module in extra_modules:
+        monkeypatch.setattr(module, "get_db", lambda: fake)
+    return fake
