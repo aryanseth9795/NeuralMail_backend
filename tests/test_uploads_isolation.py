@@ -29,6 +29,7 @@ is byte-identical after every test in the suite.
 """
 
 import asyncio
+import os
 from pathlib import Path
 
 import pytest
@@ -201,22 +202,32 @@ def test_the_canonical_filing_rules_are_unchanged(client, users, ingested, uploa
     }
 
 
-@pytest.mark.parametrize(
-    "escape,lands_as",
-    [
-        # Matches the "resume" filing rule, so the canonical name wins and the
-        # traversal never reaches a path at all.
-        ("../{bob}/resume.pdf", "resume.pdf"),
-        # Matches no filing rule, so it keeps its own name — this is the
-        # branch where the client's string really does become part of a path,
-        # and the one `os.path.basename` exists for.
-        ("../{bob}/planted.pdf", "planted.pdf"),
-        ("..\\{bob}\\planted.pdf", "planted.pdf"),
-        ("/etc/planted.pdf", "planted.pdf"),
-    ],
-)
+# Filename shapes that try to leave the caller's directory, each with the
+# canonical name a filing rule forces it onto — or `None` when it matches no
+# rule and therefore keeps its own name, which is the branch where the
+# client's string genuinely becomes part of a path.
+#
+# `None` is not laziness: on that branch the landing name is
+# `os.path.basename(filename)`, and **basename is platform-dependent**.
+# `..\bob\planted.pdf` is a traversal on Windows and a perfectly legal
+# single filename on POSIX (`posixpath.basename` leaves it whole), so
+# hardcoding "planted.pdf" would make this test pass on the dev box and fail
+# on Linux — where Phase 2 deploys. The expectation is derived from the same
+# platform semantics `shared/storage.py` runs under; the *security* assertion
+# is hardcoded, because nothing escaping the caller's directory holds
+# everywhere and is the actual point.
+_ESCAPE_ATTEMPTS = [
+    ("../{bob}/resume.pdf", "resume.pdf"),
+    ("../{bob}/planted.pdf", None),
+    ("..\\{bob}\\planted.pdf", None),
+    ("/etc/planted.pdf", None),
+    ("....//{bob}//planted.pdf", None),
+]
+
+
+@pytest.mark.parametrize("escape,canonical", _ESCAPE_ATTEMPTS)
 def test_an_upload_filename_cannot_escape_the_callers_directory(
-    client, users, ingested, uploads_root, escape, lands_as
+    client, users, ingested, uploads_root, escape, canonical
 ):
     """The one place a client-supplied string becomes part of a path.
 
@@ -229,11 +240,38 @@ def test_an_upload_filename_cannot_escape_the_callers_directory(
     only a boundary if the filename cannot step over it.
     """
     alice, bob = users
+    filename = escape.format(bob=bob.id)
 
-    _upload(client, alice, b"planted", escape.format(bob=bob.id))
+    _upload(client, alice, b"planted", filename)
 
+    # Unconditional, platform-independent, and the reason the test exists:
+    # the caller's directory is the only thing that appeared.
     assert not (uploads_root / bob.id).exists(), "the upload escaped into another user's directory"
-    assert (uploads_root / alice.id / lands_as).read_bytes() == b"planted"
+    assert [child.name for child in uploads_root.iterdir()] == [alice.id]
+
+    # Where it landed *inside* that directory: the filing rule if one matched,
+    # otherwise whatever this platform's basename() yields.
+    assert (uploads_root / alice.id / (canonical or os.path.basename(filename))).read_bytes() == b"planted"
+
+
+@pytest.mark.parametrize("escape,_canonical", _ESCAPE_ATTEMPTS)
+def test_save_upload_always_resolves_inside_the_callers_directory(uploads_root, escape, _canonical):
+    """The same property stated without any expectation to get wrong.
+
+    The test above has to say *where* the file landed, and that answer is
+    platform-dependent. This one asserts only the invariant — the resolved
+    destination's parent is the caller's own directory — which is true on
+    every platform, for every filename, and is what "the directory is a
+    boundary" actually means. If a future filing rule is added, this keeps
+    holding without being updated.
+    """
+    alice, bob = "6a76db085601ae5c18e7143d", "6a76db085601ae5c18e7143e"
+
+    destination = storage.save_upload(b"planted", escape.format(bob=bob), user_id=alice)
+
+    assert destination is not None, "the upload was not stored at all"
+    expected = Path(storage.user_uploads_dir(user_id=alice)).resolve()
+    assert Path(destination).resolve().parent == expected
 
 
 # ── Listing and deleting ──

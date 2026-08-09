@@ -137,6 +137,23 @@ def store(chroma_dir, monkeypatch):
     return vectorstore
 
 
+def test_the_default_chroma_directory_is_disposable():
+    """Prevention rather than detection, and the reason this assertion exists
+    as a test rather than a comment: a future test that forgets the `store`
+    fixture altogether still cannot reach ./chroma_data, because
+    tests/conftest.py points the session default at a temp directory. That one
+    line is easy to delete by accident; this fails when it is."""
+    from pathlib import Path
+
+    from shared.config import get_shared_settings
+
+    default = Path(get_shared_settings().chroma_persist_dir).resolve()
+    real = (Path(__file__).resolve().parent.parent / "chroma_data").resolve()
+
+    assert default != real, "the suite's default ChromaDB directory is the real one"
+    assert "jobberai-tests-chroma-" in str(default)
+
+
 def test_the_fixture_really_redirects_chromadb(store, chroma_dir):
     """Guards the guard. Every other test in this file is only as isolated as
     this fixture, and a fixture that silently stopped redirecting would leave

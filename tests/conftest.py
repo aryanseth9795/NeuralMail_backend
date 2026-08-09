@@ -19,7 +19,11 @@ directory loads before any test module here is imported, so setting the
 env var at import time of this file is early enough.
 """
 
+import atexit
 import os
+import shutil
+import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -41,6 +45,22 @@ if not os.environ.get("JWT_SECRET"):
 if not os.environ.get("ENCRYPTION_KEY"):
     os.environ["ENCRYPTION_KEY"] = "bksA8VMn14mR1fjezecl_bxpgEC_vj67CSn3lCS6Ksw="
 
+# The *default* ChromaDB directory for the whole session, set here rather than
+# left to fixtures. Unconditionally, unlike the two secrets above: there is no
+# such thing as a caller who wants the suite writing to their real store.
+#
+# This is prevention, where `real_data_directories_stay_untouched` below is
+# only detection. A test that forgets to redirect ChromaDB does not fail —
+# ./chroma_data is an ordinary working path — it succeeds, and
+# `ingest_profile` deletes a collection outright on its way. Detecting that in
+# teardown reports the loss after it has happened; making the default harmless
+# means it never does. Both are kept, because they close the hole from
+# opposite ends.
+_TEST_CHROMA_DIR = tempfile.mkdtemp(prefix="jobberai-tests-chroma-")
+atexit.register(shutil.rmtree, _TEST_CHROMA_DIR, True)
+os.environ["CHROMA_PERSIST_DIR"] = _TEST_CHROMA_DIR
+
+from shared import storage  # noqa: E402
 from shared.config import get_shared_settings  # noqa: E402
 
 # get_shared_settings() is @lru_cache()d. If it was already called (and
@@ -62,24 +82,57 @@ get_shared_settings.cache_clear()
 # `ingest_profile` deletes a whole collection, so "quietly" there means
 # "irreversibly".
 #
-# Cheap enough to run on every test (fourteen files today), and it is worth
-# far more than the equivalent code review: it holds for tests nobody has
-# written yet.
-_PROTECTED_DIRECTORIES = ("./chroma_data", "./uploads")
+# Two layers, because they do different jobs:
+#
+#   * `uploads_root_is_never_the_real_one` and the CHROMA_PERSIST_DIR default
+#     set above *prevent*: the defaults every test inherits point somewhere
+#     disposable, so forgetting costs nothing.
+#   * `real_data_directories_stay_untouched` *detects*: it compares a snapshot
+#     and fails in teardown. That is after the fact — it reports a deleted
+#     collection rather than stopping one — so it is the backstop, not the
+#     guarantee. It exists to catch a route into these paths that the
+#     redirections above do not cover.
+#
+# Anchored on this file rather than the working directory. `UPLOADS_ROOT` and
+# `chroma_persist_dir` are themselves CWD-relative today, so a different CWD
+# would move the real data too — but that is a coincidence to rely on, and a
+# guard that silently checks an empty tree is worse than none.
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_PROTECTED_DIRECTORIES = (_REPO_ROOT / "chroma_data", _REPO_ROOT / "uploads")
 
 
-def _snapshot(path: str) -> dict:
-    """Every file under `path`, by size and modification time. `{}` if the
-    directory does not exist — its later *creation* then shows up as a diff."""
-    entries = {}
-    for root, _dirs, files in os.walk(path):
-        for name in files:
-            full = os.path.join(root, name)
-            try:
-                info = os.stat(full)
-            except OSError:  # pragma: no cover — raced away mid-walk
-                continue
-            entries[os.path.relpath(full, path)] = (info.st_size, info.st_mtime_ns)
+@pytest.fixture(autouse=True)
+def uploads_root_is_never_the_real_one(tmp_path, monkeypatch):
+    """Every test gets a disposable upload tree unless it asks for its own.
+
+    `shared/storage.py` reads `UPLOADS_ROOT` at call time and is the only
+    place an uploaded-file path is built, so this one line redirects every
+    path in the application. Tests that want to inspect the tree (see
+    tests/test_uploads_isolation.py's `uploads_root`) patch it again to a
+    location they hold a handle to; autouse fixtures are set up first, so the
+    more specific one wins.
+    """
+    monkeypatch.setattr(storage, "UPLOADS_ROOT", str(tmp_path / "uploads-default"))
+
+
+def _snapshot(path: Path) -> dict:
+    """Every entry under `path`: files by size and modification time,
+    directories by name. `{}` if `path` does not exist, so its later
+    *creation* shows up as a diff.
+
+    Directories are included because a bare `ensure_user_uploads_dir` creates
+    an empty one and writes no file at all — invisible to a files-only sweep,
+    and still real data appearing in a real tree.
+    """
+    entries: dict = {}
+    if not path.exists():
+        return entries
+    for child in path.rglob("*"):
+        key = str(child.relative_to(path))
+        try:
+            entries[key] = "dir" if child.is_dir() else (child.stat().st_size, child.stat().st_mtime_ns)
+        except OSError:  # pragma: no cover — raced away mid-walk
+            continue
     return entries
 
 
