@@ -431,8 +431,11 @@ copy .env.example .env     # Then edit with your keys
 **`.env` file:**
 ```env
 GEMINI_API_KEY=your_gemini_api_key
-RESEND_API_KEY=your_resend_api_key
 MONGODB_URI=mongodb://localhost:27017
+
+# Resend: no process-wide key — each user saves their own under Settings → Keys.
+# This is only the shared fallback sender for users without a verified domain.
+PLATFORM_SENDER_EMAIL=apply@yourdomain.com
 
 # Optional overrides
 GEMINI_VISION_MODEL=gemini-2.0-flash-lite
@@ -537,15 +540,16 @@ Before using any feature, ingest your resume:
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `GEMINI_API_KEY` | ✅ | — | Google Gemini API key |
-| `RESEND_API_KEY` | ✅ | — | Resend email API key |
+| ~~`RESEND_API_KEY`~~ | — | — | **Removed.** Each user now saves their own Resend key under Settings → Keys; it is encrypted with `ENCRYPTION_KEY` and read per request. There is no process-wide sending key. |
 | `MONGODB_URI` | ❌ | `mongodb://localhost:27017` | MongoDB connection string |
 | `MONGODB_DB_NAME` | ❌ | `job_agent` | Database name |
 | `GEMINI_VISION_MODEL` | ❌ | `gemini-2.0-flash-lite` | Vision model for multimodal extraction |
 | `GEMINI_TEXT_MODEL` | ❌ | `gemini-2.0-flash-lite` | Text model for generation |
 | `GEMINI_EMBEDDING_MODEL` | ❌ | `models/gemini-embedding-001` | Embedding model for RAG |
 | `MAX_RPM` | ❌ | `15` | Gemini API rate limit (requests/min) |
-| `SENDER_EMAIL` | ✅ | — | Your DNS-verified Resend sender email (e.g., `aryan@yourdomain.com`) |
-| `REPLY_TO_EMAIL` | ❌ | — | Reply-to email for sent applications |
+| `PLATFORM_SENDER_EMAIL` | ❌ | — | Shared sender address used for users who have **not** saved a verified `sender_email` of their own — the app sends from this address and sets reply-to to the user's, so replies still reach them. Read from the legacy `SENDER_EMAIL` too. Leave empty to require every user to configure their own. |
+| `PLATFORM_SENDER_NAME` | ❌ | — | Display name shown beside `PLATFORM_SENDER_EMAIL` |
+| ~~`REPLY_TO_EMAIL`~~ | — | — | **Removed.** Reply-to is per user now (`reply_to_email` in Settings → Keys), falling back to the address they registered with. |
 
 ---
 

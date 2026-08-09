@@ -266,8 +266,7 @@ class FakeCollection:
         )
         for doc in self.documents:
             if _match(doc, filter):
-                modified = any(doc.get(k) != v for k, v in changes.items())
-                doc.update(changes)
+                modified = _apply_set(doc, changes)
                 return UpdateResult(matched_count=1, modified_count=1 if modified else 0)
         return UpdateResult(matched_count=0, modified_count=0)
 
@@ -296,6 +295,37 @@ class FakeCollection:
             else:
                 raise UnsupportedQuery(f"aggregate stage {op!r} is not implemented by the fake")
         return _AsyncIterator(docs)
+
+
+def _apply_set(doc: dict, changes: dict) -> bool:
+    """Apply a `$set` the way MongoDB does — including dotted paths.
+
+    `doc.update(changes)` was wrong for exactly one writer, and wrong
+    silently: `modules/auth/store.py::update_user_settings` `$set`s
+    `settings.<field>` (dotted, deliberately, so a partial key update cannot
+    clobber the sibling fields a whole-subdocument replace would). Real Mongo
+    descends into `settings` and writes the leaf; a flat `dict.update` created
+    a *top-level key literally named* `"settings.resend_api_key"` and left
+    `settings` untouched. Any test reading a key back after writing it through
+    the real store would therefore see None — the write appearing to succeed
+    and then vanishing, which is the worst possible failure mode for a fake.
+
+    Returns whether anything actually changed, for `modified_count`.
+    """
+    modified = False
+    for path, value in changes.items():
+        target = doc
+        *parents, leaf = path.split(".")
+        for name in parents:
+            child = target.get(name)
+            if not isinstance(child, dict):
+                child = {}
+                target[name] = child
+            target = child
+        if target.get(leaf) != value:
+            modified = True
+        target[leaf] = value
+    return modified
 
 
 def _group(docs: list[dict], spec: dict) -> list[dict]:

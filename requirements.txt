@@ -26,8 +26,11 @@ chromadb>=0.6.0
 motor==3.6.0
 pymongo>=4.9,<4.10
 
-# Email (Resend)
-resend>=2.0.0
+# Email (Resend) — no SDK. `resend` was removed in Task 1.5e: it has no
+# client object and reads the module-global `resend.api_key` at send time,
+# which cannot carry a per-user key safely under any kind of concurrency.
+# modules/mail/services/email_service.py calls the REST API over httpx
+# (below) instead.
 
 # Config
 python-dotenv==1.0.1

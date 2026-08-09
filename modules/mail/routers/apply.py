@@ -16,12 +16,18 @@ import tempfile
 import json
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException
+from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException, status
 
+from modules.auth import keys_service
 from modules.auth.deps import get_current_user, get_gemini_api_key
 from modules.mail.services import llm as llm_service
 from shared import storage, vectorstore
-from modules.mail.services.email_service import send_email
+# Imported as a module, not `from ... import send_email`: the whole point of
+# Task 1.5e is that the send is per-user and testable, and binding the
+# function object into this namespace at import time is what makes a
+# monkeypatch on the service invisible here. Same reasoning as the
+# store/keys_service imports in modules/auth/router.py.
+from modules.mail.services import email_service
 from shared import mongodb
 from modules.mail.graph.workflow import draft_graph
 from modules.mail.utils.parsers import pdf_to_images
@@ -31,6 +37,44 @@ from modules.mail.models.schemas import (
 )
 
 router = APIRouter(tags=["Apply"])
+
+
+def _send_credentials(current_user: dict) -> tuple[str, email_service.SenderIdentity]:
+    """The caller's own Resend key and resolved sender identity, or an
+    actionable 4xx.
+
+    The three failures are kept apart on purpose, because the user does
+    something different about each:
+
+      * 400, no key stored — the **common first-run state**, not an error.
+        Nobody has done anything wrong; they just have not been to Settings
+        yet. It must never be a 500, and it must be distinguishable from
+        "Resend rejected your key", which is not something this process can
+        know before it tries: that arrives as a per-draft `failed` result
+        carrying Resend's own 401 text.
+      * 409, a key is stored but will not decrypt (ENCRYPTION_KEY rotated,
+        environments mixed up). Also recoverable — re-enter it — but the fix
+        is "overwrite the one that's there", not "add one".
+      * 400, no sender address available at all (see
+        email_service.resolve_sender).
+
+    Resolved once per request, before the send loop, so a whole batch cannot
+    half-send and then discover there was never a key.
+    """
+    try:
+        return email_service.resolve_send_credentials(current_user)
+    except keys_service.KeyNotConfigured:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=email_service.KEY_NOT_CONFIGURED_DETAIL,
+        ) from None
+    except keys_service.KeyUndecryptable:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=email_service.KEY_UNREADABLE_DETAIL,
+        ) from None
+    except email_service.SenderNotConfigured as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from None
 
 
 async def _process_uploaded_files(files: List[UploadFile]) -> List[str]:
@@ -205,8 +249,26 @@ async def apply_confirm(request: ConfirmRequest, current_user: dict = Depends(ge
 
     saved_drafts = {d["draft_id"]: d for d in batch.get("drafts", [])}
     file_paths = storage.attachment_paths(user_id=user_id)
+    # The caller's own key and sender identity — one resolution for the whole
+    # batch, held in a local. It is never assigned anywhere a second request
+    # could see it, which is the entire difference between this and the
+    # process-global credential it replaces.
+    #
+    # Only resolved when there is actually something to send: confirming an
+    # empty approval list is a no-op, and must not start demanding a key the
+    # user has not configured yet.
+    api_key, sender = _send_credentials(current_user) if request.approved_drafts else (None, None)
     results = []
 
+    # Sequential, deliberately. The bug this task fixes is that the *event
+    # loop* was blocked for the duration of each send, which stalled every
+    # other user's request; awaiting httpx fixes that whether or not this
+    # loop fans out. What `asyncio.gather` would add is concurrency *within
+    # one user's batch* — against a provider whose rate limit is a couple of
+    # requests per second, with multi-MB attachments, and with no retry layer
+    # (out of scope by the brief) to catch the 429s it would earn. A batch
+    # that sends a little slower is a far better trade than a batch that
+    # silently fails a third of its emails.
     for approved in request.approved_drafts:
         draft_id = approved.draft_id
         saved_draft = saved_drafts.get(draft_id, {})
@@ -224,10 +286,14 @@ async def apply_confirm(request: ConfirmRequest, current_user: dict = Depends(ge
             attachments.append(file_paths["cover_letter"])
 
         try:
-            send_email(
+            await email_service.send_email(
+                api_key,
                 to=hr_email,
                 subject=approved.cover_email.subject,
                 body=approved.cover_email.body,
+                sender_email=sender.from_email,
+                sender_name=sender.from_name,
+                reply_to_email=sender.reply_to,
                 attachment_paths=attachments or None,
             )
             try:

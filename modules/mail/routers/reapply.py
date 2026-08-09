@@ -15,12 +15,15 @@ import asyncio
 from datetime import datetime, timedelta
 from typing import List
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, status
 
+from modules.auth import keys_service
 from modules.auth.deps import get_current_user, get_gemini_api_key
 from modules.mail.services import llm as llm_service
 from shared import storage, vectorstore
-from modules.mail.services.email_service import send_email
+# Module import, not `from ... import send_email` — see the matching comment
+# in modules/mail/routers/apply.py.
+from modules.mail.services import email_service
 from shared import mongodb
 from modules.mail.models.schemas import (
     ReapplyRequest,
@@ -36,6 +39,29 @@ router = APIRouter(tags=["ReApply"])
 
 # ── Rate limiting: 5 concurrent LLM calls to stay within 15 RPM ──
 _SEMAPHORE = asyncio.Semaphore(5)
+
+
+def _send_credentials(current_user: dict) -> tuple[str, email_service.SenderIdentity]:
+    """The caller's own Resend key and resolved sender identity, or an
+    actionable 4xx. Identical contract to apply.py's `_send_credentials` —
+    see that one for why the three failure states map to different statuses
+    (400 first-run / 409 unreadable / 400 no sender address) and why the
+    resolution happens once, before the loop.
+    """
+    try:
+        return email_service.resolve_send_credentials(current_user)
+    except keys_service.KeyNotConfigured:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=email_service.KEY_NOT_CONFIGURED_DETAIL,
+        ) from None
+    except keys_service.KeyUndecryptable:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=email_service.KEY_UNREADABLE_DETAIL,
+        ) from None
+    except email_service.SenderNotConfigured as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from None
 
 
 async def _redraft_single(
@@ -178,8 +204,15 @@ async def reapply_confirm(
     # Build a lookup from original_app_id → draft
     saved_drafts: dict = {d["original_app_id"]: d for d in batch.get("drafts", [])}
     file_paths = storage.attachment_paths(user_id=user_id)
+    # See apply.py's confirm handler: resolved once, held in a local, never
+    # module state — and only when there is something to send.
+    api_key, sender = _send_credentials(current_user) if request.approved_drafts else (None, None)
     results: List[ReapplySendResult] = []
 
+    # Sequential for the same reason as apply.py's send loop — the event-loop
+    # stall is fixed by awaiting httpx, and fanning out inside one user's
+    # batch would only buy per-batch speed at the price of Resend rate-limit
+    # rejections that nothing here retries.
     for approved in request.approved_drafts:
         original_app_id = approved.original_app_id
         saved_draft = saved_drafts.get(original_app_id, {})
@@ -205,10 +238,14 @@ async def reapply_confirm(
         body = approved.cover_email.body
 
         try:
-            send_email(
+            await email_service.send_email(
+                api_key,
                 to=hr_email,
                 subject=subject,
                 body=body,
+                sender_email=sender.from_email,
+                sender_name=sender.from_name,
+                reply_to_email=sender.reply_to,
                 attachment_paths=attachments or None,
             )
 

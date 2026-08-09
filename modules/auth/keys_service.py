@@ -121,11 +121,17 @@ def mask_key(key: str) -> str:
     return f"{key[:_MASK_REVEAL_CHARS]}{_MASK_BULLET * 4}{key[-_MASK_REVEAL_CHARS:]}"
 
 
-def _redact(text: str, key: str) -> str:
+def redact_key(text: str, key: str) -> str:
     """Some providers echo the submitted key back verbatim in their error
     body (seen in the wild from API gateways: "invalid key: <key>"). Strip
     it before this text can reach a response, a log line, or an exception
-    message anywhere upstream of this function."""
+    message anywhere upstream of this function.
+
+    Public rather than private because it is not only this module's concern:
+    `modules/mail/services/email_service.py` (Task 1.5e) returns Resend's
+    error text to the user in `SendResult.error` and needs the same
+    guarantee. One definition, one place to audit — a second copy is a
+    second place to forget."""
     if not key:
         return text
     return text.replace(key, "[REDACTED]")
@@ -140,23 +146,27 @@ def _truncate(text: str) -> str:
     return text[:_MAX_ERROR_TEXT_CHARS] + "... [truncated]"
 
 
-def _provider_message(response: httpx.Response, key: str) -> str:
+def provider_message(response: httpx.Response, key: str) -> str:
     """Best-effort extraction of a human-readable message from a
     provider's JSON error body, falling back to the raw (still redacted,
-    still truncated) response text if the body isn't the shape expected."""
+    still truncated) response text if the body isn't the shape expected.
+
+    Public for the same reason as redact_key: the email send path
+    (Task 1.5e) surfaces Resend's error text to the user and must get the
+    redaction *and* the truncation from here rather than growing its own."""
     try:
         data = response.json()
     except ValueError:
-        return _truncate(_redact(response.text, key))
+        return _truncate(redact_key(response.text, key))
 
     if isinstance(data, dict):
         error = data.get("error")
         if isinstance(error, dict) and isinstance(error.get("message"), str):
-            return _truncate(_redact(error["message"], key))
+            return _truncate(redact_key(error["message"], key))
         if isinstance(data.get("message"), str):
-            return _truncate(_redact(data["message"], key))
+            return _truncate(redact_key(data["message"], key))
 
-    return _truncate(_redact(response.text, key))
+    return _truncate(redact_key(response.text, key))
 
 
 def _check_response(
@@ -182,11 +192,11 @@ def _check_response(
         return
     if response.status_code in invalid_key_statuses:
         raise InvalidProviderKey(
-            f"{provider_name} rejected this key: {_provider_message(response, key)}"
+            f"{provider_name} rejected this key: {provider_message(response, key)}"
         )
     raise ProviderUnavailableError(
         f"{provider_name} returned an unexpected response (HTTP {response.status_code}) while "
-        f"validating this key: {_provider_message(response, key)}"
+        f"validating this key: {provider_message(response, key)}"
     )
 
 
@@ -211,7 +221,7 @@ async def validate_gemini_key(key: str) -> None:
             response = await client.get(_GEMINI_MODELS_URL, params={"key": key})
     except httpx.HTTPError as e:
         raise ProviderUnavailableError(
-            f"Could not reach the Gemini API to validate this key: {_redact(str(e), key)}"
+            f"Could not reach the Gemini API to validate this key: {redact_key(str(e), key)}"
         ) from e
 
     _check_response(response, key, "Gemini", _GEMINI_INVALID_KEY_STATUSES)
@@ -232,7 +242,7 @@ async def validate_resend_key(key: str) -> None:
             )
     except httpx.HTTPError as e:
         raise ProviderUnavailableError(
-            f"Could not reach the Resend API to validate this key: {_redact(str(e), key)}"
+            f"Could not reach the Resend API to validate this key: {redact_key(str(e), key)}"
         ) from e
 
     _check_response(response, key, "Resend", _RESEND_INVALID_KEY_STATUSES)
