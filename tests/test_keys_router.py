@@ -29,6 +29,7 @@ from fastapi.testclient import TestClient
 
 import main
 from modules.auth import keys_service, service, store
+from modules.auth.models import PLAIN_SETTINGS_FIELDS, UserSettings
 from shared import crypto
 
 ME_KEYS_URL = "/api/auth/me/keys"
@@ -50,13 +51,11 @@ def _undecryptable_ciphertext() -> str:
 
 
 def _default_settings(**overrides) -> dict:
-    settings = {
-        "gemini_api_key": None,
-        "resend_api_key": None,
-        "sender_email": None,
-        "reply_to_email": None,
-        "llm_provider": "gemini",
-    }
+    """The `settings` subdocument a freshly registered user gets. Built from
+    UserSettings itself rather than restated literally, so a field added there
+    (Task 1.5g added eight) cannot leave this fake describing a user shape the
+    application no longer creates."""
+    settings = UserSettings().model_dump()
     settings.update(overrides)
     return settings
 
@@ -492,9 +491,117 @@ def test_get_keys_defaults_to_not_configured(client):
         "resend_api_key": None,
         "resend_configured": False,
         "resend_status": "unset",
+        # Every non-secret field, unset. Spelled out rather than generated
+        # from PLAIN_SETTINGS_FIELDS on purpose: this assertion is the one
+        # place the wire contract Task 1.6 builds against is written down
+        # literally, and deriving it from the same constant the response is
+        # built from would make it agree with any change automatically.
         "sender_email": None,
         "reply_to_email": None,
+        "full_name": None,
+        "headline": None,
+        "phone": None,
+        "portfolio_url": None,
+        "github_url": None,
+        "linkedin_url": None,
+        "contact_email": None,
+        "writing_notes": None,
     }
+
+
+# ── Candidate identity (Task 1.5g): non-secret, stored and returned in full ──
+
+_IDENTITY_BODY = {
+    "full_name": "Alice Aurora Nakamura",
+    "headline": "MSc Distributed Systems, ETH Zurich (2024)",
+    "phone": "+41-79-555-0101",
+    "portfolio_url": "https://alice-nakamura.example",
+    "github_url": "https://github.com/alice-nakamura",
+    "linkedin_url": "https://linkedin.com/in/alice-nakamura",
+    "contact_email": "alice.work@alice-nakamura.example",
+    "writing_notes": "Lead with the Kafka migration.",
+}
+
+
+def test_identity_fields_round_trip_through_put_and_get(client, fake_store):
+    put = client.put(ME_KEYS_URL, json=_IDENTITY_BODY, headers=_auth_header())
+    assert put.status_code == 200, put.text
+
+    get = client.get(ME_KEYS_URL, headers=_auth_header())
+    assert get.status_code == 200, get.text
+
+    for field, value in _IDENTITY_BODY.items():
+        assert put.json()[field] == value, f"{field} came back wrong from PUT"
+        assert get.json()[field] == value, f"{field} came back wrong from GET"
+        # Stored as plain text: not Fernet ciphertext, not masked. These are
+        # not secrets and are handled exactly like `sender_email` next to them.
+        assert fake_store._users[USER_ID]["settings"][field] == value
+
+
+def test_identity_fields_are_never_masked_or_encrypted(client, fake_store):
+    """The failure this rules out is a well-meaning future change treating
+    anything in `settings` as a credential: a masked `full_name` signs every
+    email "Alic••••mura", and an encrypted one signs them with ciphertext."""
+    client.put(ME_KEYS_URL, json=_IDENTITY_BODY, headers=_auth_header())
+
+    stored = fake_store._users[USER_ID]["settings"]
+    for field, value in _IDENTITY_BODY.items():
+        assert stored[field] == value
+        assert "•" not in stored[field]
+        assert crypto.encrypt(value) != stored[field]
+
+
+def test_saving_a_name_leaves_the_stored_keys_untouched(client, fake_store):
+    """The partial-update guarantee, extended to the new fields: eight more
+    optional fields in one request body must not clear the two credentials
+    sitting beside them."""
+    existing = crypto.encrypt(GEMINI_KEY)
+    fake_store._users[USER_ID]["settings"]["gemini_api_key"] = existing
+
+    r = client.put(ME_KEYS_URL, json={"full_name": "Alice"}, headers=_auth_header())
+
+    assert r.status_code == 200, r.text
+    assert fake_store._users[USER_ID]["settings"]["gemini_api_key"] == existing
+    assert r.json()["gemini_configured"] is True
+
+
+def test_an_identity_field_can_be_cleared_with_a_blank(client, fake_store):
+    """Unlike an API key (422 for a blank — see `_strip_and_reject_blank`), a
+    blank identity field means "remove this". A user who no longer wants their
+    phone number on outgoing mail needs a way to take it off."""
+    client.put(ME_KEYS_URL, json={"phone": "+41-79-555-0101"}, headers=_auth_header())
+
+    r = client.put(ME_KEYS_URL, json={"phone": "   "}, headers=_auth_header())
+
+    assert r.status_code == 200, r.text
+    assert r.json()["phone"] == ""
+    assert fake_store._users[USER_ID]["settings"]["phone"] == ""
+
+
+def test_every_plain_settings_field_actually_round_trips(client, fake_store):
+    """PLAIN_SETTINGS_FIELDS drives both the write and the response. This is
+    the guard that a field added to that tuple — and therefore advertised in
+    KeysResponse — is genuinely reachable through the request schema too,
+    rather than silently never persisting."""
+    body = {
+        field: (f"someone-{i}@example.com" if field.endswith("email") else f"value-{i}")
+        for i, field in enumerate(PLAIN_SETTINGS_FIELDS)
+    }
+
+    r = client.put(ME_KEYS_URL, json=body, headers=_auth_header())
+
+    assert r.status_code == 200, r.text
+    for field, value in body.items():
+        assert r.json()[field] == value, f"{field} is in PLAIN_SETTINGS_FIELDS but did not persist"
+
+
+def test_writing_notes_longer_than_the_cap_is_a_422(client, fake_store):
+    """Injected verbatim into an LLM prompt on every draft, so it is bounded.
+    Rejected at the schema boundary rather than truncated silently."""
+    r = client.put(ME_KEYS_URL, json={"writing_notes": "x" * 2001}, headers=_auth_header())
+
+    assert r.status_code == 422
+    assert fake_store._users[USER_ID]["settings"]["writing_notes"] is None
 
 
 def test_get_keys_returns_masked_values_and_never_plaintext(client, fake_store):

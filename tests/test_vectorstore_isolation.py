@@ -404,6 +404,9 @@ def test_apply_unified_pins_the_caller_into_the_graph_state(monkeypatch):
     install_fake_db(monkeypatch, auth_store)
     user = asyncio.run(auth_store.create_user("alice@example.com", b"$2b$12$not-a-real-hash"))
     user_id = str(user["_id"])
+    # Task 1.5g: drafting refuses outright for a user with no saved name, so
+    # without this the route would 400 before it ever built a graph state.
+    asyncio.run(auth_store.update_user_settings(user_id, {"full_name": "Alice Example"}))
     headers = {"Authorization": f"Bearer {service.create_access_token(user_id)}"}
 
     invoked = []

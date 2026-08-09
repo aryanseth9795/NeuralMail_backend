@@ -98,11 +98,18 @@ async def fetch_profile_context(state: DraftState) -> dict:
 
 async def generate_cover_email(state: DraftState) -> dict:
     """Node 4: Generate personalized cover email using Gemini."""
+    # Read outside the try, for the third time in this file and for the same
+    # reason as check_duplicate and fetch_profile_context: the `except` below
+    # turns anything raised in here into a per-draft "Email generation failed"
+    # string. A state that lost `identity` is a wiring bug, not a draft that
+    # happened not to work, and it must not be reported as the latter.
+    identity = state["identity"]
+
     try:
         job_info = state["job_info"]
         profile_context = state.get("profile_context", "")
         email = await llm_service.generate_cover_email(
-            state["gemini_api_key"], job_info, profile_context
+            state["gemini_api_key"], job_info, profile_context, identity
         )
         return {"cover_email": email, "draft_status": "drafted"}
     except Exception as e:

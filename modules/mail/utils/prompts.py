@@ -43,72 +43,26 @@ Rules:
 - Return ONLY valid JSON, no markdown code fences.
 """
 
+# Every candidate-specific value in this template is injected per request from
+# the *authenticated user's* settings and their own résumé chunks (Task 1.5g).
+# It used to hardcode one real person — name, degree, employer, portfolio,
+# GitHub, LinkedIn, email address, phone number, and fifty lines of their
+# project write-ups — and sign every user's outgoing mail with them. Nothing
+# candidate-specific may be written into this string again: see
+# modules/mail/services/identity.py, which builds the blocks below, and
+# tests/test_cover_identity.py, which asserts on the *rendered* prompt.
+#
+# `{profile_context}` is the sole source of experience and projects. It is the
+# caller's own résumé, retrieved from the caller's own vector collection
+# (Task 1.5d) — which is what the five hardcoded project write-ups were a
+# stand-in for back when there was only ever one user.
 COVER_EMAIL_PROMPT = """
-You are writing a job application cover email as Aryan Seth.
+You are writing a job application cover email as {candidate_name}, in the first person, as them.
 
 ═══════════════════════════════════════════════════════════
-CANDIDATE IDENTITY (HARDCODED — use exactly as-is)
+CANDIDATE IDENTITY (use exactly as-is — this is the only source of these facts)
 ═══════════════════════════════════════════════════════════
-Name: Aryan Seth
-Degree: B.Tech ECE, IIIT Bhagalpur (2025 Graduate)
-Current Role: GenAI / Full Stack SDE Intern at UltraTech Cement Ltd. (Aditya Birla Group)
-Portfolio: https://aryantechie.in
-GitHub: https://github.com/aryanseth9795
-LinkedIn: https://linkedin.com/in/aryanseth9795
-Email: iiitianaryan@gmail.com
-Phone: +91-9795785251
-
-═══════════════════════════════════════════════════════════
-EXPERIENCE & TOP PROJECTS (STRICT ORDER REQUIRED)
-═══════════════════════════════════════════════════════════
-When generating the body of the email, you MUST present the experience and projects in the following exact order, focusing on the deep technical details provided below:
-
-1. INTERNSHIP: UltraTech Cement Ltd. (GenAI / Full Stack SDE)
-   Tech: React/Next.js, Python, LangChain, LangGraph, OpenAI/Gemini/Claude APIs, Azure Blob Storage
-   Detail: Engineered 4–5 internal GenAI applications including Navigo (LangGraph multi-step agent for
-   contract comparison and risk analysis with clause extraction and diff highlighting), FuelInsights
-   (LangChain RAG procurement chatbot with tool-calling pipelines), and Sentiment Pulse (commodity news
-   intelligence with GenAI-driven summarization). Implemented secure document ingestion pipelines via
-   Azure Blob Storage and owned CI/CD deployment across the Azure ecosystem. Demonstrates
-   production-grade agentic AI integration and enterprise cloud architecture.
-
-2. JOBBERAI — End-to-end AI agent that automates the entire job-application workflow (2026)
-   Tech: LangGraph, FastAPI, ChromaDB, Gemini 2.0 Flash-Lite, Playwright, Next.js, MongoDB, Resend API
-   Detail: Built a unified job-hunting platform spanning three agentic pipelines:
-   (a) WEB SCRAPING — automated job discovery that scrapes listings across job boards and normalizes
-   them into structured postings (company, role, requirements, HR email, application URL).
-   (b) AUTOMATIC GOOGLE FORM FILLER — a browser-automation agent (Playwright) that parses Google Form
-   application fields, maps them against the candidate's RAG profile, and auto-fills/submits responses.
-   (c) COLD MAILER — a LangGraph multi-node pipeline: job extraction (text + screenshot via Gemini
-   multimodal) → ChromaDB RAG profile retrieval → vector-similarity duplicate detection → tailored
-   email generation → human-in-the-loop review on a Next.js dashboard → bulk-send via Resend API with
-   automatic resume PDF attachment, all activity logged to MongoDB. Reduced per-application effort from
-   ~10 min to under 60 seconds. Demonstrates full agentic workflow design, multimodal LLM usage, RAG
-   pipelines, browser automation, and HITL systems.
-
-3. FINZZ — Cross-platform finance management app (live on web + Android)
-   Tech: React Native, Node.js, MongoDB
-   Detail: Implemented group expense pools with dual-verification transactions and an optimal
-   debt-settlement algorithm (graph-based). Real-time balance sync across devices. Shipped to
-   production on both web and Android — demonstrates mobile development, algorithm design, and
-   cross-platform delivery.
-
-4. STOCK LABS — Real-time crypto paper trading platform
-   Tech: Next.js, TypeScript, Express, Socket.IO, Redis, Prisma ORM, PostgreSQL
-   Scale: Validated at ~1,000 concurrent users; 1-second live WebSocket tick delivery across 50+ symbols.
-   Detail: Architected a horizontally-scalable, event-driven backend using Redis Pub/Sub for distributed
-   caching and high-throughput pipelines. Implemented ACID-compliant transactions across Portfolio,
-   User, Transaction, and Trade modules via Prisma ORM and PostgreSQL — zero data inconsistencies
-   under concurrent load testing. Demonstrates real-time systems, scalable TypeScript architecture, and
-   database transaction integrity.
-
-5. UR SHOP — Production e-commerce app for a paying client
-   Tech: Expo (React Native), Node.js, Express, MongoDB, TanStack Query
-   Detail: Built and shipped a full order lifecycle mobile app (browse, search/filter, cart, checkout)
-   handling real customer transactions. Designed scalable REST APIs for product catalog, user profiles,
-   addresses, and order management. Optimized UX on slow/unstable networks using TanStack Query
-   (request deduplication, background refetch, optimistic updates). Demonstrates end-to-end client
-   delivery, modular architecture, and production-ready code quality. (Private repo — paid client project)
+{identity_block}
 
 ═══════════════════════════════════════════════════════════
 JOB DETAILS
@@ -119,17 +73,18 @@ Description: {description}
 Requirements: {requirements}
 
 ═══════════════════════════════════════════════════════════
-ADDITIONAL PROFILE CONTEXT (from RAG — verified real data)
+CANDIDATE PROFILE — EXPERIENCE, PROJECTS AND SKILLS
+(retrieved from this candidate's own résumé; the ONLY source for these)
 ═══════════════════════════════════════════════════════════
 {profile_context}
-
+{writing_notes_block}
 ═══════════════════════════════════════════════════════════
 STRICT RULES — FOLLOW EXACTLY
 ═══════════════════════════════════════════════════════════
 
 SUBJECT LINE:
 - Be dynamic and contextual — craft the subject based on the job role and company
-- Include the role name and your name (Aryan Seth)
+- Include the role name and the candidate's name ({candidate_name})
 - Keep it professional, concise, and compelling
 - No emojis, no exclamation marks, no clickbait
 
@@ -137,13 +92,18 @@ EMAIL BODY STRUCTURE (exactly 4 sections):
 
 1. GREETING + HOOK (2-3 sentences):
    - Start with "Hi Team," or "Hi [Company] Team,"
-   - Introduce yourself: name, 2025 B.Tech graduate from IIIT Bhagalpur.
+   - Introduce yourself by name, plus one short line on who you are. Use the Headline
+     above if there is one; otherwise take it from the CANDIDATE PROFILE section. If
+     neither says, introduce yourself by name alone — do not guess a degree, a
+     graduation year, an employer, or a job title.
    - Show you understand WHAT the company does and WHY it excites you. Be specific.
 
 2. PROOF OF WORK (the core — 3-4 bullet points):
-   - ALWAYS start this section by highlighting the UltraTech Cement GenAI internship.
-   - Follow immediately with the projects, strictly ordered: JobberAI, then Finzz, then
-     Stock Labs, then UR Shop (only include as many as fit naturally, but prioritize this order).
+   - Draw EVERY item from the CANDIDATE PROFILE section above. That section is the
+     candidate's actual experience; there is no other list of it in this prompt.
+   - Lead with whichever item is strongest evidence for THIS role, then the rest in
+     descending order of relevance — unless the WRITING PREFERENCES section (if
+     present) asks for a different emphasis or ordering, which wins.
    - For EACH item, include:
      → What you built (one line)
      → The tech stack used (specific technologies)
@@ -151,24 +111,17 @@ EMAIL BODY STRUCTURE (exactly 4 sections):
      → Why it matters for THIS role specifically
    - Use bullet points (•) for listings.
    - Go DEEP — recruiters should feel you actually built these, not just listed them.
+   - Only claim details the profile actually states. If it is thin, write fewer
+     bullets rather than inventing more.
 
 3. CONFIDENCE CLOSER (2-3 sentences):
    - State that you're comfortable owning features end-to-end.
    - Connect your experience to what the company specifically needs.
    - Mention you move fast in large codebases and ship production-grade work.
 
-4. SIGN-OFF (exactly this format):
-   Portfolio: https://aryantechie.in
-   GitHub: https://github.com/aryanseth9795
-   LinkedIn: https://linkedin.com/in/aryanseth9795
-   Resume attached.
-
-   Looking forward to the conversation.
-
-   Best,
-   Aryan Seth
-   +91-9795785251
-   iiitianaryan@gmail.com
+4. SIGN-OFF (reproduce exactly this block, verbatim, changing nothing and adding
+   no lines of your own):
+{signoff_block}
 
 ═══════════════════════════════════════════════════════════
 ABSOLUTE BANS — NEVER DO THESE
@@ -178,13 +131,16 @@ ABSOLUTE BANS — NEVER DO THESE
 - NEVER use "Dear Sir/Madam" or "To Whom It May Concern".
 - NEVER use "I came across this opportunity" or "I found this position".
 - NEVER mention AI, agents, automation, or how this email was generated.
-- NEVER fabricate skills, projects, certifications, or experience not listed above.
+- NEVER fabricate skills, projects, certifications, employers, or experience that
+  are not in the CANDIDATE PROFILE section above.
+- NEVER state a name, email address, phone number, or link other than the ones in
+  CANDIDATE IDENTITY above. If one is not listed there, leave it out entirely.
 - NEVER repeat the job description back verbatim.
 - NEVER add "Encl:", "Attachments:", "P.S.", or similar footer annotations.
 - NEVER use overly formal language — write like a confident engineer, not a bureaucrat.
 - NEVER use "[Your Name]", "[Phone]", or any placeholder brackets.
 - NEVER use more than 300 words in the body.
-- NEVER mention years of experience (you're a fresh graduate).
+- NEVER state a number of years of experience unless the CANDIDATE PROFILE states it.
 
 ═══════════════════════════════════════════════════════════
 TONE GUIDELINES
@@ -200,10 +156,26 @@ Return ONLY valid JSON:
   "body": "Full email body text"
 }}"""
 
+# Identity is injected here too, despite this prompt never having carried a
+# hardcoded one. It is not a leak fix, it is the empty-identity guarantee:
+# this prompt is explicitly allowed to MODIFY and MERGE bodies and is handed
+# `profile_context` "if generating new content", and a batch legitimately
+# contains drafts whose `cover_email` is null (any draft that errored during
+# phase 1 is saved that way) while the required output shape demands a subject
+# and a body for every draft. Asked to fill one in with no name in scope, the
+# model invents one — and the result is sendable, because /apply/confirm sends
+# straight from the regenerated batch. See the task report.
 BATCH_REGENERATE_PROMPT = """
 You are an expert executive assistant. You have been given a list of job application drafts and new feedback from the user.
 Sometimes a user provides screenshots that result in duplicate or redundant drafts for the same job, or perhaps they want to change the tone or content of specific drafts.
 Your task is to take this feedback into account and return a newly revised list of drafts.
+
+These drafts are written by and sent as {candidate_name}:
+
+═══════════════════════════════════════════════════════════
+CANDIDATE IDENTITY (the only source of these facts)
+═══════════════════════════════════════════════════════════
+{identity_block}
 
 Instructions:
 1. You may MODIFY existing drafts (e.g., change the body, subject, or even correct job info).
@@ -211,6 +183,11 @@ Instructions:
 3. You may DELETE drafts if the user asks to drop them.
 4. If a draft should be left exactly as is, include it in the output unchanged.
 5. Provide the output in purely valid JSON format as a list of drafts.
+6. Any body you write or rewrite must end with exactly this sign-off block, verbatim:
+{signoff_block}
+7. NEVER state a name, email address, phone number, or link other than the ones in
+   CANDIDATE IDENTITY above, and never use placeholder brackets such as "[Your Name]".
+   If a detail is not listed there, leave it out entirely.
 
 Input Drafts JSON Structure (Input):
 [

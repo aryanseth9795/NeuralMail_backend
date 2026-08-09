@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from modules.auth import keys_service, service, store
 from modules.auth.deps import get_current_user
 from modules.auth.models import (
+    PLAIN_SETTINGS_FIELDS,
     KeysResponse,
     LoginRequest,
     RefreshRequest,
@@ -167,8 +168,11 @@ def _to_keys_response(stored_settings: dict, plaintext_overrides: Optional[dict]
         resend_api_key=resend_masked,
         resend_configured=resend_status == "ok",
         resend_status=resend_status,
-        sender_email=stored_settings.get("sender_email"),
-        reply_to_email=stored_settings.get("reply_to_email"),
+        # Every non-secret field, in full, straight off the stored settings —
+        # driven by the one list in models.py rather than restated here, so a
+        # field added to UserSettings cannot be silently missing from the
+        # response.
+        **{field: stored_settings.get(field) for field in PLAIN_SETTINGS_FIELDS},
     )
 
 
@@ -219,10 +223,12 @@ async def update_keys(request: UpdateKeysRequest, current_user: dict = Depends(g
             ) from None
         to_store["resend_api_key"] = crypto.encrypt(key)
 
-    if "sender_email" in provided:
-        to_store["sender_email"] = provided["sender_email"]
-    if "reply_to_email" in provided:
-        to_store["reply_to_email"] = provided["reply_to_email"]
+    # The non-secret fields need no provider round trip and no encryption —
+    # they are stored exactly as sent. Same list that builds the response, so
+    # "it round-trips" is structural rather than something to remember.
+    for field in PLAIN_SETTINGS_FIELDS:
+        if field in provided:
+            to_store[field] = provided[field]
 
     # Every provided key has now passed provider validation (or we've
     # already returned a 400/503 above) — only now do we touch the store.

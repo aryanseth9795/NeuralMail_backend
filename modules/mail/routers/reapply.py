@@ -24,6 +24,7 @@ from shared import storage, vectorstore
 # Module import, not `from ... import send_email` — see the matching comment
 # in modules/mail/routers/apply.py.
 from modules.mail.services import email_service
+from modules.mail.services import identity as identity_service
 from shared import mongodb
 from modules.mail.models.schemas import (
     ReapplyRequest,
@@ -64,8 +65,27 @@ def _send_credentials(current_user: dict) -> tuple[str, email_service.SenderIden
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from None
 
 
+def _drafting_identity(current_user: dict) -> identity_service.CandidateIdentity:
+    """The caller's own candidate identity, or an actionable 400. Identical
+    contract to apply.py's `_drafting_identity` — see that one for why a
+    missing name is the first-run state rather than a 500, and why it is
+    resolved once, up front, rather than per draft."""
+    try:
+        return identity_service.resolve_identity(current_user)
+    except identity_service.IdentityNotConfigured:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=identity_service.IDENTITY_NOT_CONFIGURED_DETAIL,
+        ) from None
+
+
 async def _redraft_single(
-    api_key: str, app: dict, semaphore: asyncio.Semaphore, *, user_id: str
+    api_key: str,
+    app: dict,
+    semaphore: asyncio.Semaphore,
+    *,
+    user_id: str,
+    identity: identity_service.CandidateIdentity,
 ) -> ReapplyDraft:
     """Re-draft a single application using existing profile RAG + LLM generation.
 
@@ -97,7 +117,9 @@ async def _redraft_single(
                 profile_context = ""
 
             # Generate new cover email (1 LLM call)
-            new_email = await llm_service.generate_cover_email(api_key, job_info, profile_context)
+            new_email = await llm_service.generate_cover_email(
+                api_key, job_info, profile_context, identity
+            )
 
             return ReapplyDraft(
                 original_app_id=original_app_id,
@@ -132,6 +154,10 @@ async def reapply_draft(request: ReapplyRequest, current_user: dict = Depends(ge
     Processes up to 5 concurrently to respect the 15 RPM LLM limit.
     """
     user_id = str(current_user["_id"])
+    # Up front, before the date parsing and the Mongo read: re-drafting writes
+    # a fresh letter for every application in the range, and every one of them
+    # is signed.
+    identity = _drafting_identity(current_user)
 
     # Parse dates
     try:
@@ -162,7 +188,10 @@ async def reapply_draft(request: ReapplyRequest, current_user: dict = Depends(ge
     # Process all concurrently, capped at 5 via semaphore
     semaphore = asyncio.Semaphore(5)
     api_key = get_gemini_api_key()
-    tasks = [_redraft_single(api_key, app, semaphore, user_id=user_id) for app in apps]
+    tasks = [
+        _redraft_single(api_key, app, semaphore, user_id=user_id, identity=identity)
+        for app in apps
+    ]
     drafts: List[ReapplyDraft] = await asyncio.gather(*tasks)
 
     batch_id = str(uuid.uuid4())

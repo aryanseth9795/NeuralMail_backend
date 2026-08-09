@@ -9,7 +9,7 @@ service.py's purity rule so schemas can be unit tested without a DB.
 from datetime import datetime
 from typing import Literal, Optional
 
-from pydantic import BaseModel, EmailStr, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 # Tri-state machine-readable signal for one provider key field.
 #   "unset"      - never configured; nothing stored.
@@ -35,15 +35,73 @@ def _check_password_bytes(password: str) -> str:
     return password
 
 
+# The settings fields that are *not* secrets: stored as plain text, never
+# Fernet-encrypted, never masked, returned in full by GET/PUT /me/keys.
+#
+# Named once, here, next to UserSettings, because three places have to agree
+# on exactly this list — the request schema, the response schema, and the
+# router's pass-through to store.update_user_settings. When they disagreed by
+# hand-written repetition, adding a field meant remembering three edits and
+# the failure mode was a field that silently never persisted.
+#
+# `sender_email` and `reply_to_email` (Task 1.2) set the treatment the Task
+# 1.5g identity fields below follow exactly: plain string in, plain string
+# out, per-field `$set`.
+PLAIN_SETTINGS_FIELDS = (
+    "sender_email",
+    "reply_to_email",
+    # ── Candidate identity (Task 1.5g) ──
+    "full_name",
+    "headline",
+    "phone",
+    "portfolio_url",
+    "github_url",
+    "linkedin_url",
+    "contact_email",
+    "writing_notes",
+)
+
+
 class UserSettings(BaseModel):
     """Per-user settings. Created empty at registration; Task 1.2 populates
-    real values (per-user API keys, sender identity, provider choice)."""
+    the per-user API keys and sender identity, Task 1.5g the candidate
+    identity that signs a cover email.
+
+    The identity fields are deliberately *structured settings*, not values
+    inferred from the résumé by RAG. An LLM asked to read a phone number or
+    an email address out of retrieved text can produce a plausible-looking
+    wrong one, and nobody would ever notice: the application email simply
+    goes out with a dead number on it. A slightly-off sentence about a
+    project is visible on a read-through; a wrong digit is not. Experience
+    and projects *do* come from RAG (see COVER_EMAIL_PROMPT's
+    `{profile_context}`) — only the contact facts are typed in.
+    """
 
     gemini_api_key: Optional[str] = None
     resend_api_key: Optional[str] = None
     sender_email: Optional[str] = None
     reply_to_email: Optional[str] = None
     llm_provider: str = "gemini"
+
+    # ── Candidate identity (Task 1.5g) ──
+    # Not secrets: no Fernet, no masking, returned in full — exactly how
+    # sender_email is handled one field up.
+    full_name: Optional[str] = None
+    headline: Optional[str] = None  # e.g. "B.Tech ECE, IIIT Bhagalpur (2025)"
+    phone: Optional[str] = None
+    portfolio_url: Optional[str] = None
+    github_url: Optional[str] = None
+    linkedin_url: Optional[str] = None
+    # Falls back to the registration email when unset, so the sign-off can
+    # never be missing an address — see
+    # modules.mail.services.identity.resolve_identity.
+    contact_email: Optional[str] = None
+    # One optional free-text field for the emphasis/ordering preferences that
+    # used to be hardcoded into COVER_EMAIL_PROMPT around one person's CV
+    # ("lead with the UltraTech internship", "then JobberAI, then Finzz...",
+    # "never mention years of experience"). Injected verbatim when set. One
+    # field, deliberately — not a rules engine and not a template DSL.
+    writing_notes: Optional[str] = None
 
 
 class RegisterRequest(BaseModel):
@@ -87,6 +145,50 @@ class UpdateKeysRequest(BaseModel):
     resend_api_key: Optional[str] = None
     sender_email: Optional[EmailStr] = None
     reply_to_email: Optional[EmailStr] = None
+
+    # ── Candidate identity (Task 1.5g) ──
+    # `contact_email` gets EmailStr because that is exactly how the two
+    # address fields above are already treated; the rest are free text (a
+    # phone number's shape is not something this app should have opinions
+    # about, and a portfolio URL may legitimately be typed without a scheme).
+    full_name: Optional[str] = None
+    headline: Optional[str] = None
+    phone: Optional[str] = None
+    portfolio_url: Optional[str] = None
+    github_url: Optional[str] = None
+    linkedin_url: Optional[str] = None
+    contact_email: Optional[EmailStr] = None
+    # Capped, unlike the fields above, because this one is injected verbatim
+    # into an LLM prompt: an unbounded free-text field there is unbounded
+    # tokens on every draft the user generates. 2000 characters is far more
+    # than the emphasis rules it exists for and far less than a pasted CV.
+    writing_notes: Optional[str] = Field(default=None, max_length=2000)
+
+    @field_validator(
+        "full_name",
+        "headline",
+        "phone",
+        "portfolio_url",
+        "github_url",
+        "linkedin_url",
+        "writing_notes",
+    )
+    @classmethod
+    def _strip_identity_text(cls, v: Optional[str]) -> Optional[str]:
+        """Strip surrounding whitespace, and let the result stand even if it
+        is empty.
+
+        Deliberately *not* `_strip_and_reject_blank`'s treatment: for an API
+        key, a blank string is malformed input with no meaning, so it's a 422.
+        For an identity field it has an obvious meaning — "clear this" — and
+        rejecting it would leave a user no way to remove a phone number they
+        no longer want on their outgoing mail. A stored blank reads back as
+        unset everywhere downstream (see
+        modules.mail.services.identity._clean), which for `full_name`
+        specifically means drafting returns the first-run state again rather
+        than signing a letter with an empty name.
+        """
+        return v.strip() if v is not None else v
 
     @field_validator("gemini_api_key", "resend_api_key")
     @classmethod
@@ -138,6 +240,20 @@ class KeysResponse(BaseModel):
     resend_status: KeyStatus = "unset"
     sender_email: Optional[str] = None
     reply_to_email: Optional[str] = None
+
+    # ── Candidate identity (Task 1.5g) ──
+    # Additive only: nothing above changed shape, so Task 1.6 (and the
+    # existing frontend) keep working against the same contract. Returned in
+    # full — these are not secrets, so there is no masked form of them and no
+    # `*_configured` flag to go with them.
+    full_name: Optional[str] = None
+    headline: Optional[str] = None
+    phone: Optional[str] = None
+    portfolio_url: Optional[str] = None
+    github_url: Optional[str] = None
+    linkedin_url: Optional[str] = None
+    contact_email: Optional[str] = None
+    writing_notes: Optional[str] = None
 
 
 class RefreshRequest(BaseModel):

@@ -67,6 +67,12 @@ def _make_user(email: str) -> User:
     # bcrypt for a property test_auth_router.py already covers.
     user = asyncio.run(auth_store.create_user(email, b"$2b$12$not-a-real-hash"))
     user_id = str(user["_id"])
+    # A saved name, because since Task 1.5g the drafting routes refuse to write
+    # a letter for a user who has none (see
+    # modules.mail.services.identity.resolve_identity). That refusal is a 400
+    # and it is tested for its own sake in tests/test_cover_identity.py; here
+    # it would only mask the ownership 404s this file exists to pin.
+    asyncio.run(auth_store.update_user_settings(user_id, {"full_name": f"Owner of {email}"}))
     return User(user_id, service.create_access_token(user_id))
 
 
@@ -277,7 +283,7 @@ def test_apply_regenerate_rejects_another_users_batch(client, users, monkeypatch
         alice, "alice-batch-3", drafts=[{"draft_id": "d1", "job_info": {"role": "Engineer"}}]
     )
 
-    async def _fake_regenerate(api_key, drafts_json, feedback, profile_context):
+    async def _fake_regenerate(api_key, drafts_json, feedback, profile_context, identity):
         return [{"draft_id": "d1", "job_info": {"role": "Engineer"}, "cover_email": None}]
 
     monkeypatch.setattr(apply_router.llm_service, "regenerate_batch", _fake_regenerate)
@@ -298,7 +304,7 @@ def test_reapply_draft_cannot_redraft_another_users_history(client, users, monke
     alice, bob = users
     _seed_application(alice, company_name="AliceCo")
 
-    async def _fake_cover_email(api_key, job_info, profile_context):
+    async def _fake_cover_email(api_key, job_info, profile_context, identity):
         return {"subject": "s", "body": "b"}
 
     monkeypatch.setattr(reapply_router.llm_service, "generate_cover_email", _fake_cover_email)

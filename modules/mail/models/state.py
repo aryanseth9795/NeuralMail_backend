@@ -2,6 +2,8 @@
 
 from typing import TypedDict, Optional, List
 
+from modules.mail.services.identity import CandidateIdentity
+
 
 class DraftState(TypedDict):
     """LangGraph state for the email draft workflow (per-job)."""
@@ -21,6 +23,13 @@ class DraftState(TypedDict):
     # fetch_profile_context — read per-user collections, so a run that lost
     # this would either read nobody's data or, worse, somebody else's.
     user_id: str
+    # Who this letter is written and signed as (Task 1.5g) — the calling
+    # user's own name, contact details and links, resolved from their settings
+    # and pinned here at the same single `ainvoke` site as the two fields
+    # above, for the same reason. The cover-email prompt used to carry one
+    # hardcoded person instead, so every user's mail went out signed as the
+    # operator with the operator's phone number in the body.
+    identity: CandidateIdentity
 
     # After extraction
     job_info: Optional[dict]

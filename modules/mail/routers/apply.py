@@ -28,6 +28,9 @@ from shared import storage, vectorstore
 # monkeypatch on the service invisible here. Same reasoning as the
 # store/keys_service imports in modules/auth/router.py.
 from modules.mail.services import email_service
+# Module import, not `from ... import resolve_identity` — same reasoning as
+# email_service directly above.
+from modules.mail.services import identity as identity_service
 from shared import mongodb
 from modules.mail.graph.workflow import draft_graph
 from modules.mail.utils.parsers import pdf_to_images
@@ -77,6 +80,29 @@ def _send_credentials(current_user: dict) -> tuple[str, email_service.SenderIden
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from None
 
 
+def _drafting_identity(current_user: dict) -> identity_service.CandidateIdentity:
+    """The caller's own candidate identity, or an actionable 400.
+
+    A user who has not saved their name is in the **first-run state**, the
+    same class of thing as not having saved a Resend key yet (see
+    `_send_credentials` above): nobody has done anything wrong, they have just
+    not been to Settings. It must not be a 500, and it must not be papered
+    over — the two ways of papering over it are `[Your Name]` reaching a
+    recruiter and the model inventing a person, and drafting nothing is better
+    than either.
+
+    Resolved once per request, before any LLM call, so a batch cannot
+    half-draft and then discover there was never a name to sign with.
+    """
+    try:
+        return identity_service.resolve_identity(current_user)
+    except identity_service.IdentityNotConfigured:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=identity_service.IDENTITY_NOT_CONFIGURED_DETAIL,
+        ) from None
+
+
 async def _process_uploaded_files(files: List[UploadFile]) -> List[str]:
     """Convert uploaded files to list of base64 images for Gemini Vision."""
     all_images = []
@@ -113,6 +139,9 @@ async def apply_unified(
     user_id = str(current_user["_id"])
     batch_id = str(uuid.uuid4())
     api_key = get_gemini_api_key()
+    # Before any uploaded file is parsed or any token is spent: a user with no
+    # name saved cannot be written as, so there is nothing to draft.
+    identity = _drafting_identity(current_user)
     all_images = []
     if files:
         all_images = await _process_uploaded_files(files)
@@ -151,6 +180,11 @@ async def apply_unified(
                 # must read the *caller's* profile and dedup history, and
                 # concurrent runs for different users share this process.
                 "user_id": user_id,
+                # Pinned here, not re-read per node, for the same reason as
+                # the two fields above (Task 1.5g): this is who the letter is
+                # signed as, and a concurrent run for another user must not
+                # be able to influence it.
+                "identity": identity,
                 "job_info": None,
                 "is_duplicate": False,
                 "duplicate_details": None,
@@ -199,6 +233,11 @@ async def apply_regenerate(
     if not drafts_list:
         raise HTTPException(status_code=400, detail="Batch contains no drafts")
 
+    # Regeneration is allowed to rewrite a body, merge two, or fill in one that
+    # phase 1 left as null — and its output goes straight to /apply/confirm.
+    # So it needs a real name for the same reason drafting does.
+    identity = _drafting_identity(current_user)
+
     drafts_json = json.dumps(drafts_list, indent=2)
     combined_query = " ".join([d.get("job_info", {}).get("role", "") for d in drafts_list])
     try:
@@ -211,7 +250,7 @@ async def apply_regenerate(
 
     try:
         new_drafts = await llm_service.regenerate_batch(
-            get_gemini_api_key(), drafts_json, request.feedback, profile_context
+            get_gemini_api_key(), drafts_json, request.feedback, profile_context, identity
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Regeneration failed: {e}")
