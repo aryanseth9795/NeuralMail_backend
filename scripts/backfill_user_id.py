@@ -17,21 +17,28 @@ own. It is invoked by hand, by the person operating the deployment:
 
 ## What it touches, and what it deliberately does not
 
-Backfilled — real history a user would want back:
-    * `applications`
-    * `reapplications`
-    * `scraped_jobs`
+Backfilled — real, currently-visitable history:
+    * `applications`      — GET /api/applications and the dashboard.
+    * `reapplications`     — written by the re-apply flow.
+    * `scraped_jobs`       — GET /api/jobs/scraped (per-user listings).
+    * `form_sessions`      — GET /fill-form/history, backed by
+      `shared.mongodb.list_form_sessions`, which the frontend calls via
+      `getFormHistory()` (frontend/lib/api.ts). A real, scoped, user-visible
+      history page — a pre-migration session is invisible on that page the
+      exact same way a pre-migration application is invisible on the
+      dashboard, so it belongs in this list for the same reason.
 
-Deliberately skipped (see the task report for the full reasoning, including
-one place this script's author disagrees with the brief's framing):
-    * `batches` — pending HITL email-review state. There is no endpoint that
-      lists batches at all (only single-batch lookup by an id the caller
-      must already hold), so a pre-migration batch_id is unreachable
+Deliberately skipped:
+    * `batches` — pending HITL email-review state. There is no endpoint
+      that lists batches at all (only single-batch lookup by an id the
+      caller must already hold, e.g. `get_batch`) — checked directly
+      against `modules/mail/routers/apply.py` and `reapply.py`, neither of
+      which defines one. A pre-migration batch_id is therefore unreachable
       regardless of a user_id stamp, and its drafts are stale the moment a
-      newer batch supersedes them.
-    * `form_sessions` — listed here as ephemeral to mirror `batches`, though
-      note it does have a real history endpoint (`GET /fill-form/history`);
-      see the task report.
+      newer batch supersedes them. This is the one collection in this
+      module's original scope for which "no list-all endpoint" is actually
+      true — see the task report for the earlier, incorrect version of this
+      docstring, which claimed the same of `form_sessions` without checking.
 
 Also out of scope, and untouched by this script or anything else in this
 repo change:
@@ -68,16 +75,25 @@ from typing import Optional
 
 from shared.mongodb import get_db
 
-# The three collections that carry real, user-facing history from before
-# user_id scoping existed. Deliberately not `batches` or `form_sessions` —
-# see the module docstring and the task report.
-COLLECTIONS_TO_BACKFILL: tuple[str, ...] = ("applications", "reapplications", "scraped_jobs")
+# The four collections that carry real, user-facing history from before
+# user_id scoping existed — each reachable through a real, scoped list/GET
+# endpoint today. Deliberately not `batches` — see the module docstring and
+# the task report.
+COLLECTIONS_TO_BACKFILL: tuple[str, ...] = (
+    "applications",
+    "reapplications",
+    "scraped_jobs",
+    "form_sessions",
+)
 
 # Named here only so a reader (and a test) can see the exclusion is a
 # deliberate, visible decision rather than an omission. Not used by any
-# backfill logic below — these collections are simply never mentioned in
-# COLLECTIONS_TO_BACKFILL.
-EPHEMERAL_COLLECTIONS_SKIPPED: tuple[str, ...] = ("batches", "form_sessions")
+# backfill logic below — this collection is simply never mentioned in
+# COLLECTIONS_TO_BACKFILL. `form_sessions` used to be listed here too; it
+# was moved into COLLECTIONS_TO_BACKFILL once GET /fill-form/history was
+# confirmed to be a real history endpoint rather than assumed to lack one
+# — see the task report.
+EPHEMERAL_COLLECTIONS_SKIPPED: tuple[str, ...] = ("batches",)
 
 # The filter that makes this script idempotent and non-destructive: a
 # document is an "orphan" only if the field is entirely absent. A document
@@ -211,8 +227,8 @@ def _parse_args(argv: Optional[list] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Backfill user_id onto pre-multi-tenant documents in applications, "
-            "reapplications and scraped_jobs. Dry-run by default; pass --apply "
-            "to actually write."
+            "reapplications, scraped_jobs and form_sessions. Dry-run by "
+            "default; pass --apply to actually write."
         )
     )
     parser.add_argument(

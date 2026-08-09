@@ -98,6 +98,7 @@ async def test_dry_run_reports_what_it_would_do_without_writing(monkeypatch, cap
     db.applications.documents.append(_orphan())
     db.reapplications.documents.append(_orphan())
     db.scraped_jobs.documents.append(_orphan())
+    db.form_sessions.documents.append(_orphan())
 
     exit_code = await run(db, apply=False)
 
@@ -144,6 +145,7 @@ async def test_apply_reports_per_collection_counts(monkeypatch, capsys):
     db.applications.documents.extend([_orphan(), _orphan()])
     db.reapplications.documents.append(_orphan())
     # scraped_jobs left empty on purpose: 0 found, 0 updated must be reported too.
+    db.form_sessions.documents.append(_orphan())
 
     exit_code = await run(db, apply=True)
 
@@ -152,6 +154,7 @@ async def test_apply_reports_per_collection_counts(monkeypatch, capsys):
     assert "applications: 2 orphan(s) found, 2 updated" in out
     assert "reapplications: 1 orphan(s) found, 1 updated" in out
     assert "scraped_jobs: 0 orphan(s) found, 0 updated" in out
+    assert "form_sessions: 1 orphan(s) found, 1 updated" in out
 
 
 # ── Idempotence: a second --apply run is a no-op ──
@@ -278,28 +281,51 @@ async def test_user_id_not_matching_any_registered_user_refuses(monkeypatch):
         assert OTHER_USER_ID in str(exc)
 
 
-# ── The ephemeral collections are left alone ──
+# ── The ephemeral collection is left alone; form_sessions is not ephemeral ──
 
 
 async def test_ephemeral_collections_are_left_alone(monkeypatch):
     db = install_fake_db(monkeypatch)
     db.users.documents.append(_user(EARLIER, "owner@example.com"))
-    assert EPHEMERAL_COLLECTIONS_SKIPPED == ("batches", "form_sessions")
+    # `batches` is the only genuinely unreachable collection: no list-all
+    # endpoint exists, so a stamped user_id would buy nothing.
+    assert EPHEMERAL_COLLECTIONS_SKIPPED == ("batches",)
     for name in EPHEMERAL_COLLECTIONS_SKIPPED:
         assert name not in COLLECTIONS_TO_BACKFILL
 
     batch_orphan = {"_id": "batch-uuid-1", "drafts": []}
-    session_orphan = {"_id": "session-uuid-1", "form_url": "https://forms.example.com/x"}
     db.batches.documents.append(batch_orphan)
-    db.form_sessions.documents.append(session_orphan)
 
     exit_code = await run(db, apply=True)
 
     assert exit_code == 0
     assert db.batches.documents == [batch_orphan]
-    assert db.form_sessions.documents == [session_orphan]
     assert "user_id" not in db.batches.documents[0]
-    assert "user_id" not in db.form_sessions.documents[0]
+
+
+async def test_form_sessions_are_backfilled_not_skipped(monkeypatch):
+    """GET /fill-form/history is a real, scoped, user-visible page.
+
+    An orphaned session is invisible there for exactly the same reason an
+    orphaned application is invisible on the dashboard, so it is history
+    worth restoring — not ephemeral state.
+    """
+    db = install_fake_db(monkeypatch)
+    user = _user(EARLIER, "owner@example.com")
+    db.users.documents.append(user)
+    assert "form_sessions" in COLLECTIONS_TO_BACKFILL
+    assert "form_sessions" not in EPHEMERAL_COLLECTIONS_SKIPPED
+
+    session_orphan = {"_id": "session-uuid-1", "form_url": "https://forms.example.com/x"}
+    owned = {"_id": "session-uuid-2", "user_id": OTHER_USER_ID}
+    db.form_sessions.documents.extend([session_orphan, owned])
+
+    exit_code = await run(db, apply=True)
+
+    assert exit_code == 0
+    assert db.form_sessions.documents[0]["user_id"] == str(user["_id"])
+    # The already-owned session keeps its owner.
+    assert db.form_sessions.documents[1]["user_id"] == OTHER_USER_ID
 
 
 # ── "First registered" is resolved by created_at ascending, and it shows ──
