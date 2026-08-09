@@ -20,7 +20,7 @@ from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException
 
 from modules.auth.deps import get_current_user, get_gemini_api_key
 from modules.mail.services import llm as llm_service
-from shared import vectorstore
+from shared import storage, vectorstore
 from modules.mail.services.email_service import send_email
 from shared import mongodb
 from modules.mail.graph.workflow import draft_graph
@@ -31,19 +31,6 @@ from modules.mail.models.schemas import (
 )
 
 router = APIRouter(tags=["Apply"])
-
-
-def _get_attachment_paths() -> dict:
-    """Find resume and cover letter PDFs in ./uploads/."""
-    uploads_dir = "./uploads"
-    result: dict = {"resume": None, "cover_letter": None}
-    resume_path = os.path.join(uploads_dir, "resume.pdf")
-    cover_letter_path = os.path.join(uploads_dir, "cover_letter.pdf")
-    if os.path.exists(resume_path):
-        result["resume"] = resume_path
-    if os.path.exists(cover_letter_path):
-        result["cover_letter"] = cover_letter_path
-    return result
 
 
 async def _process_uploaded_files(files: List[UploadFile]) -> List[str]:
@@ -210,7 +197,7 @@ async def apply_confirm(request: ConfirmRequest, current_user: dict = Depends(ge
         raise HTTPException(status_code=404, detail=f"Batch {request.batch_id} not found")
 
     saved_drafts = {d["draft_id"]: d for d in batch.get("drafts", [])}
-    file_paths = _get_attachment_paths()
+    file_paths = storage.attachment_paths(user_id=user_id)
     results = []
 
     for approved in request.approved_drafts:

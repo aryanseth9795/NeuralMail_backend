@@ -12,7 +12,6 @@ another user's application history.
 
 import uuid
 import asyncio
-import os
 from datetime import datetime, timedelta
 from typing import List
 
@@ -20,7 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from modules.auth.deps import get_current_user, get_gemini_api_key
 from modules.mail.services import llm as llm_service
-from shared import vectorstore
+from shared import storage, vectorstore
 from modules.mail.services.email_service import send_email
 from shared import mongodb
 from modules.mail.models.schemas import (
@@ -37,19 +36,6 @@ router = APIRouter(tags=["ReApply"])
 
 # ── Rate limiting: 5 concurrent LLM calls to stay within 15 RPM ──
 _SEMAPHORE = asyncio.Semaphore(5)
-
-
-def _get_attachment_paths() -> dict:
-    """Find resume and cover letter PDFs in ./uploads/."""
-    uploads_dir = "./uploads"
-    result: dict = {"resume": None, "cover_letter": None}
-    resume_path = os.path.join(uploads_dir, "resume.pdf")
-    cover_letter_path = os.path.join(uploads_dir, "cover_letter.pdf")
-    if os.path.exists(resume_path):
-        result["resume"] = resume_path
-    if os.path.exists(cover_letter_path):
-        result["cover_letter"] = cover_letter_path
-    return result
 
 
 async def _redraft_single(api_key: str, app: dict, semaphore: asyncio.Semaphore) -> ReapplyDraft:
@@ -187,7 +173,7 @@ async def reapply_confirm(
 
     # Build a lookup from original_app_id → draft
     saved_drafts: dict = {d["original_app_id"]: d for d in batch.get("drafts", [])}
-    file_paths = _get_attachment_paths()
+    file_paths = storage.attachment_paths(user_id=user_id)
     results: List[ReapplySendResult] = []
 
     for approved in request.approved_drafts:
