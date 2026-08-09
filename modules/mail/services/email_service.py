@@ -71,6 +71,7 @@ begin with.
 
 import base64
 import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Optional, List
@@ -87,10 +88,23 @@ _RESEND_EMAILS_URL = "https://api.resend.com/emails"
 # carries nothing.
 _TIMEOUT_SECONDS = 30.0
 
-# Resend's own statuses for "this key is not usable" — worth naming in the
-# error text, because the fix ("re-enter your key") is completely different
-# from the fix for a 422 (bad recipient) or a 5xx (try again later).
-_KEY_REJECTED_STATUSES = frozenset({401, 403})
+# Statuses that mean "this key is not usable" *on the send endpoint* — worth
+# naming in the error text, because the fix ("re-enter your key") is
+# completely different from the fix for a 422 (bad recipient) or a 5xx (try
+# again later).
+#
+# 401 only, and deliberately NOT the {401, 403} that keys_service uses. That
+# set is correct for `GET /domains`, where 403 really does mean the key was
+# refused. On `POST /emails` a 403 is overwhelmingly
+# "The <domain> domain is not verified" — a *sender configuration* problem,
+# and, because Resend verifies domains per account, the single most likely
+# way a send fails in this app (every user of a shared platform domain has to
+# verify it in their own account). Reporting that as a rejected API key sends
+# someone to Settings to replace a perfectly good credential, which is the
+# exact mistake keys_service._check_response's asymmetric-risk comment exists
+# to avoid. A 403 falls through to the generic branch, which quotes Resend's
+# own message — and Resend's message names the domain and the fix.
+_KEY_REJECTED_STATUSES = frozenset({401})
 
 OWN_DOMAIN: Literal["own_domain"] = "own_domain"
 PLATFORM: Literal["platform"] = "platform"
@@ -98,8 +112,13 @@ PLATFORM: Literal["platform"] = "platform"
 SenderMode = Literal["own_domain", "platform"]
 
 # Single-sourced, user-facing text for the three "you have to go configure
-# something" states. Both send routers surface these verbatim, so the
-# wording only exists once and the settings UI (Task 1.6) can match it.
+# something" states. Both send routers surface these verbatim, so the wording
+# only exists once and the settings UI (Task 1.6) can match it — and, more
+# importantly, can *branch* on it: KEY_NOT_CONFIGURED_DETAIL and
+# SENDER_NOT_CONFIGURED_DETAIL are both 400s, so the status code alone does
+# not separate "add a key" from "choose a sender address". Comparing against
+# these exported constants does. (KEY_UNREADABLE_DETAIL has its own 409 and
+# needs no such help, but is exported for symmetry.)
 KEY_NOT_CONFIGURED_DETAIL = (
     "No Resend API key is configured for your account. Add one under "
     "Settings → Keys before sending email."
@@ -107,6 +126,27 @@ KEY_NOT_CONFIGURED_DETAIL = (
 KEY_UNREADABLE_DETAIL = (
     "Your stored Resend API key could not be read — it was most likely saved "
     "under a different encryption key. Re-enter it under Settings → Keys."
+)
+SENDER_NOT_CONFIGURED_DETAIL = (
+    "No sender address is available: you have not saved a sender email under "
+    "Settings → Keys, and this deployment has no shared sender address "
+    "configured."
+)
+
+# Wall-clock ceiling for one confirm request's whole send loop.
+#
+# The loop is sequential and each send has its own 30s timeout, so N drafts
+# against an unresponsive Resend is 30N seconds of a client connection held
+# open — 25 minutes for a 50-draft batch, long after any reverse proxy has
+# given up and taken the results array with it. A deadline is not a retry
+# (which is out of scope): it bounds the request and, crucially, lets the
+# response still say which drafts were sent and which were not attempted.
+# 300s is far more than a realistic batch needs at Resend's couple-of-sends-
+# per-second, and far less than the uncapped worst case.
+BATCH_TIME_BUDGET_SECONDS = 300.0
+BATCH_BUDGET_EXHAUSTED_DETAIL = (
+    "This batch ran out of time before this draft was sent — nothing was sent "
+    "for it. Confirm the remaining drafts again to continue."
 )
 
 
@@ -182,11 +222,7 @@ def resolve_sender(user: dict) -> SenderIdentity:
     platform = get_settings()
     platform_email = _clean(platform.platform_sender_email)
     if not platform_email:
-        raise SenderNotConfigured(
-            "No sender address is available: you have not saved a sender email "
-            "under Settings → Keys, and this deployment has no shared sender "
-            "address configured."
-        )
+        raise SenderNotConfigured(SENDER_NOT_CONFIGURED_DETAIL)
 
     return SenderIdentity(
         mode=PLATFORM,
@@ -219,6 +255,27 @@ def resolve_send_credentials(user: dict) -> tuple[str, SenderIdentity]:
     return api_key, resolve_sender(user)
 
 
+class SendBudget:
+    """The wall clock for one batch's send loop.
+
+    Started when the loop starts; `exhausted()` is checked before each draft,
+    so a batch that runs long stops attempting sends and reports the rest as
+    not-attempted rather than holding the request open indefinitely. Nothing
+    is ever interrupted mid-send — a send that has started always finishes on
+    its own timeout, so this can never leave the caller unsure whether an
+    email went out.
+    """
+
+    def __init__(self, seconds: Optional[float] = None):
+        # Read at construction, not bound as a default argument, so a test
+        # (or an operator patching the constant) actually changes it.
+        budget = BATCH_TIME_BUDGET_SECONDS if seconds is None else seconds
+        self._deadline = time.monotonic() + budget
+
+    def exhausted(self) -> bool:
+        return time.monotonic() >= self._deadline
+
+
 def _recipients(to: str) -> List[str]:
     """Resend takes a list. Preserves the pre-1.5e behaviour of accepting a
     single string holding several addresses separated by commas or
@@ -232,8 +289,15 @@ def _from_header(sender_email: str, sender_name: Optional[str]) -> str:
     return f"{name} <{sender_email}>" if name else sender_email
 
 
-def _build_attachments(attachment_paths: List[str]) -> List[dict]:
+def encode_attachments(attachment_paths: List[str]) -> List[dict]:
     """Read each existing path and encode it for the wire.
+
+    Public so a caller sending a *batch* can do this once instead of once per
+    email. Every draft in a batch attaches the same one or two files, and
+    re-reading and re-base64-ing a 3 MB résumé thirty times is thirty
+    synchronous chunks of work on the event loop — a smaller version of
+    exactly the stall this task exists to remove. Pass the result to
+    `send_email(attachments=...)`.
 
     Base64, not the SDK's `list(f.read())` byte-array idiom: that idiom was
     a quirk of `resend`'s own serializer (Phase 0 Task 0.5 correctly left it
@@ -287,6 +351,7 @@ async def send_email(
     sender_name: Optional[str] = None,
     reply_to_email: Optional[str] = None,
     attachment_paths: Optional[List[str]] = None,
+    attachments: Optional[List[dict]] = None,
 ) -> dict:
     """Send one email through Resend's REST API on the caller's own key.
 
@@ -304,7 +369,13 @@ async def send_email(
             resolve_sender for which mode produced it.
         reply_to_email: where replies go. In platform mode this is what
             keeps a recruiter's reply reaching the user.
-        attachment_paths: local file paths; missing ones are skipped.
+        attachment_paths: local file paths; missing ones are skipped. Read
+            and base64-encoded here, which is the convenient form for a
+            one-off send.
+        attachments: already-encoded attachments, as `encode_attachments`
+            returns them. Takes precedence over `attachment_paths` when
+            supplied — the form a batch sender should use, so the same
+            résumé is not re-read and re-encoded once per draft.
 
     Returns:
         Resend's parsed JSON response (`{"id": ...}` on success), or `{}` if
@@ -342,9 +413,9 @@ async def send_email(
     if reply_to:
         payload["reply_to"] = reply_to
 
-    attachments = _build_attachments(attachment_paths or [])
-    if attachments:
-        payload["attachments"] = attachments
+    encoded = attachments if attachments is not None else encode_attachments(attachment_paths or [])
+    if encoded:
+        payload["attachments"] = encoded
 
     try:
         async with httpx.AsyncClient(timeout=_TIMEOUT_SECONDS) as client:
@@ -355,14 +426,14 @@ async def send_email(
             )
     except httpx.HTTPError as e:
         # This string is returned to the client (it becomes
-        # `SendResult.error`), so it is redacted unconditionally rather than
-        # on the assumption that httpx never puts a header in an exception
-        # message. It does, in at least one case: LocalProtocolError quotes
-        # the offending header bytes — which is why the key is stripped above
-        # before it can produce one.
-        raise EmailSendError(
-            f"Could not reach Resend to send this email: {keys_service.redact_key(str(e), api_key)}"
-        ) from None
+        # `SendResult.error`), so it gets both halves of the treatment every
+        # other path into that field already gets via provider_message:
+        # redaction, because httpx does put header bytes in an exception
+        # message (LocalProtocolError quotes them — which is why the key is
+        # stripped above before it can produce one), and truncation, because
+        # an httpx.HTTPError string is not length-bounded either.
+        detail = keys_service.truncate_provider_text(keys_service.redact_key(str(e), api_key))
+        raise EmailSendError(f"Could not reach Resend to send this email: {detail}") from None
 
     _raise_for_response(response, api_key)
 

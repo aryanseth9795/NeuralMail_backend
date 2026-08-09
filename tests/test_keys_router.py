@@ -705,6 +705,61 @@ async def test_validate_resend_key_429_maps_to_503_not_400(monkeypatch):
         await keys_service.validate_resend_key(RESEND_KEY)
 
 
+# ── redact_key against escaped renderings ──
+#
+# `redact_key` is a literal `text.replace(key, ...)`, which is blind to the
+# way an error formatter renders a key containing a control character. h11
+# reports a bad Authorization header as
+# `Illegal header value b'Bearer re_ABCD\nEFGH_secret'`, where the newline is
+# the two characters `\` and `n` — so the raw key is not a substring and the
+# redaction silently misses. That is reachable here: a stored key with an
+# internal newline produces exactly this inside validate_resend_key's
+# ProviderUnavailableError, which router.py hands back as a 503 detail, i.e.
+# the user's own key echoed to them in an error. redact_key now strips the
+# `unicode_escape` rendering as well.
+
+_CONTROL_CHAR_KEY = "re_ABCD\nEFGH_secretbody"
+
+
+def test_redact_key_strips_an_escaped_rendering_of_the_key():
+    escaped = _CONTROL_CHAR_KEY.encode("unicode_escape").decode("ascii")
+    text = f"Illegal header value b'Bearer {escaped}'"
+    assert _CONTROL_CHAR_KEY not in text  # a plain replace would miss entirely
+
+    redacted = keys_service.redact_key(text, _CONTROL_CHAR_KEY)
+
+    assert "secretbody" not in redacted
+    assert "[REDACTED]" in redacted
+
+
+def test_redact_key_is_unchanged_for_an_ordinary_key():
+    assert keys_service.redact_key(f"invalid key: {RESEND_KEY}", RESEND_KEY) == (
+        "invalid key: [REDACTED]"
+    )
+
+
+def test_redact_key_leaves_text_alone_when_the_key_is_absent():
+    assert keys_service.redact_key("nothing to see", RESEND_KEY) == "nothing to see"
+
+
+async def test_a_control_char_key_does_not_echo_back_in_the_503_detail(monkeypatch):
+    """The reachable end of the above: httpx refuses to build the header and
+    raises LocalProtocolError (an httpx.HTTPError), which
+    validate_resend_key turns into a ProviderUnavailableError the router
+    returns as a 503 detail."""
+    escaped = _CONTROL_CHAR_KEY.encode("unicode_escape").decode("ascii")
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        _client_raising(httpx.LocalProtocolError(f"Illegal header value b'Bearer {escaped}'")),
+    )
+
+    with pytest.raises(keys_service.ProviderUnavailableError) as exc_info:
+        await keys_service.validate_resend_key(_CONTROL_CHAR_KEY)
+
+    assert "secretbody" not in str(exc_info.value)
+
+
 async def test_validate_resend_key_502_html_page_maps_to_503_and_is_truncated(monkeypatch):
     """Simulates a WAF/CDN 502 page in front of Resend: a large HTML body,
     not JSON. Must map to 503 (not 400 — this says nothing about the key)

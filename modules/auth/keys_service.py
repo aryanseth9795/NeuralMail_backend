@@ -131,16 +131,37 @@ def redact_key(text: str, key: str) -> str:
     `modules/mail/services/email_service.py` (Task 1.5e) returns Resend's
     error text to the user in `SendResult.error` and needs the same
     guarantee. One definition, one place to audit — a second copy is a
-    second place to forget."""
+    second place to forget.
+
+    Both the key *and* its escaped rendering are stripped. A plain
+    `text.replace(key, ...)` is blind to the way error formatters render a
+    key containing a control character: h11 reports a bad Authorization
+    header as `Illegal header value b'Bearer re_ABCD\\nEFGH_secret'`, where
+    the newline is the two literal characters `\\` and `n`, so the raw key
+    never appears as a substring and the redaction silently misses. That is
+    reachable here today — a stored key with an internal newline produces
+    exactly this text inside validate_resend_key's ProviderUnavailableError,
+    which the router returns to the user as a 503 detail. Redacting
+    `key.encode("unicode_escape")` as well closes it for every caller of
+    this function rather than at one call site."""
     if not key:
         return text
-    return text.replace(key, "[REDACTED]")
+    text = text.replace(key, "[REDACTED]")
+    escaped = key.encode("unicode_escape").decode("ascii")
+    if escaped != key:
+        text = text.replace(escaped, "[REDACTED]")
+    return text
 
 
-def _truncate(text: str) -> str:
+def truncate_provider_text(text: str) -> str:
     """Cap arbitrary provider error text (which can be a full HTML page —
     a WAF/CDN 502 in front of Resend, for instance) before it flows into
-    an exception message and, from there, an HTTPException detail."""
+    an exception message and, from there, an HTTPException detail.
+
+    Public alongside redact_key and provider_message: any path that puts
+    third-party text into a user-visible message needs the cap, including
+    ones that never see an httpx.Response (a transport error's own string —
+    see email_service's send path, which used to redact without capping)."""
     if len(text) <= _MAX_ERROR_TEXT_CHARS:
         return text
     return text[:_MAX_ERROR_TEXT_CHARS] + "... [truncated]"
@@ -157,16 +178,16 @@ def provider_message(response: httpx.Response, key: str) -> str:
     try:
         data = response.json()
     except ValueError:
-        return _truncate(redact_key(response.text, key))
+        return truncate_provider_text(redact_key(response.text, key))
 
     if isinstance(data, dict):
         error = data.get("error")
         if isinstance(error, dict) and isinstance(error.get("message"), str):
-            return _truncate(redact_key(error["message"], key))
+            return truncate_provider_text(redact_key(error["message"], key))
         if isinstance(data.get("message"), str):
-            return _truncate(redact_key(data["message"], key))
+            return truncate_provider_text(redact_key(data["message"], key))
 
-    return _truncate(redact_key(response.text, key))
+    return truncate_provider_text(redact_key(response.text, key))
 
 
 def _check_response(

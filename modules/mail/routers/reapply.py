@@ -207,6 +207,13 @@ async def reapply_confirm(
     # See apply.py's confirm handler: resolved once, held in a local, never
     # module state — and only when there is something to send.
     api_key, sender = _send_credentials(current_user) if request.approved_drafts else (None, None)
+    # Encoded once for the whole batch — see apply.py's confirm handler.
+    encoded_attachments = (
+        {kind: email_service.encode_attachments([path]) for kind, path in file_paths.items() if path}
+        if request.approved_drafts
+        else {}
+    )
+    budget = email_service.SendBudget()
     results: List[ReapplySendResult] = []
 
     # Sequential for the same reason as apply.py's send loop — the event-loop
@@ -215,6 +222,17 @@ async def reapply_confirm(
     # rejections that nothing here retries.
     for approved in request.approved_drafts:
         original_app_id = approved.original_app_id
+
+        # Bounded like apply.py's loop: checked before the attempt, never
+        # mid-send.
+        if budget.exhausted():
+            results.append(ReapplySendResult(
+                original_app_id=original_app_id,
+                status="failed",
+                error=email_service.BATCH_BUDGET_EXHAUSTED_DETAIL,
+            ))
+            continue
+
         saved_draft = saved_drafts.get(original_app_id, {})
 
         # Use override HR email if provided, else fall back to original
@@ -227,12 +245,12 @@ async def reapply_confirm(
             ))
             continue
 
-        # Resolve attachments
+        # Resolve attachments (already encoded, once, above)
         attachments = []
-        if approved.attach_resume and file_paths.get("resume"):
-            attachments.append(file_paths["resume"])
-        if approved.attach_cover_letter and file_paths.get("cover_letter"):
-            attachments.append(file_paths["cover_letter"])
+        if approved.attach_resume:
+            attachments.extend(encoded_attachments.get("resume", []))
+        if approved.attach_cover_letter:
+            attachments.extend(encoded_attachments.get("cover_letter", []))
 
         subject = approved.cover_email.subject
         body = approved.cover_email.body
@@ -246,7 +264,7 @@ async def reapply_confirm(
                 sender_email=sender.from_email,
                 sender_name=sender.from_name,
                 reply_to_email=sender.reply_to,
-                attachment_paths=attachments or None,
+                attachments=attachments,
             )
 
             # Save to isolated reapplications collection

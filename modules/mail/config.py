@@ -41,10 +41,11 @@ class MailerSettings(BaseSettings):
     # inventing one here would be a setting nothing else in the system knows
     # about (see email_service.resolve_sender). Task 1.6 may want to add one
     # properly.
-    platform_sender_name: str = Field(
-        default="",
-        validation_alias=AliasChoices("PLATFORM_SENDER_NAME"),
-    )
+    #
+    # No validation_alias here, unlike the address above: this field is new in
+    # 1.5e, so it has no legacy name to accept, and `PLATFORM_SENDER_NAME` is
+    # what pydantic-settings reads for it by default anyway.
+    platform_sender_name: str = ""
 
     # Profile data (for fallback directory-based ingestion)
     profile_dir: str = "./data/profile"

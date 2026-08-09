@@ -258,6 +258,17 @@ async def apply_confirm(request: ConfirmRequest, current_user: dict = Depends(ge
     # empty approval list is a no-op, and must not start demanding a key the
     # user has not configured yet.
     api_key, sender = _send_credentials(current_user) if request.approved_drafts else (None, None)
+    # Read and base64-encoded once for the whole batch, not once per draft:
+    # every draft attaches the same résumé, and re-encoding a few MB per
+    # iteration is a smaller copy of the very event-loop stall this task
+    # removes. `encode_attachments` yields [] for a file the user never
+    # uploaded, so a missing one simply contributes nothing below.
+    encoded_attachments = (
+        {kind: email_service.encode_attachments([path]) for kind, path in file_paths.items() if path}
+        if request.approved_drafts
+        else {}
+    )
+    budget = email_service.SendBudget()
     results = []
 
     # Sequential, deliberately. The bug this task fixes is that the *event
@@ -271,6 +282,18 @@ async def apply_confirm(request: ConfirmRequest, current_user: dict = Depends(ge
     # silently fails a third of its emails.
     for approved in request.approved_drafts:
         draft_id = approved.draft_id
+
+        # Checked before the attempt, never mid-send, so every draft is
+        # either definitely sent, definitely failed, or explicitly reported
+        # as not attempted.
+        if budget.exhausted():
+            results.append(SendResult(
+                draft_id=draft_id,
+                status="failed",
+                error=email_service.BATCH_BUDGET_EXHAUSTED_DETAIL,
+            ))
+            continue
+
         saved_draft = saved_drafts.get(draft_id, {})
         job_info = saved_draft.get("job_info", {})
         hr_email = approved.hr_email or job_info.get("hr_email", "")
@@ -280,10 +303,10 @@ async def apply_confirm(request: ConfirmRequest, current_user: dict = Depends(ge
             continue
 
         attachments = []
-        if approved.attach_resume and file_paths.get("resume"):
-            attachments.append(file_paths["resume"])
-        if approved.attach_cover_letter and file_paths.get("cover_letter"):
-            attachments.append(file_paths["cover_letter"])
+        if approved.attach_resume:
+            attachments.extend(encoded_attachments.get("resume", []))
+        if approved.attach_cover_letter:
+            attachments.extend(encoded_attachments.get("cover_letter", []))
 
         try:
             await email_service.send_email(
@@ -294,7 +317,7 @@ async def apply_confirm(request: ConfirmRequest, current_user: dict = Depends(ge
                 sender_email=sender.from_email,
                 sender_name=sender.from_name,
                 reply_to_email=sender.reply_to,
-                attachment_paths=attachments or None,
+                attachments=attachments,
             )
             try:
                 await asyncio.to_thread(

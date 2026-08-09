@@ -434,8 +434,10 @@ GEMINI_API_KEY=your_gemini_api_key
 MONGODB_URI=mongodb://localhost:27017
 
 # Resend: no process-wide key — each user saves their own under Settings → Keys.
-# This is only the shared fallback sender for users without a verified domain.
-PLATFORM_SENDER_EMAIL=apply@yourdomain.com
+# Optional: a shared fallback sender for users who have not saved a verified
+# sender address of their own. Leave empty to require every user to configure
+# one (they get a clear 400 telling them to, not a failure).
+PLATFORM_SENDER_EMAIL=
 
 # Optional overrides
 GEMINI_VISION_MODEL=gemini-2.0-flash-lite

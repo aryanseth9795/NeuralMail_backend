@@ -412,6 +412,47 @@ async def test_a_422_is_reported_as_a_refused_email_not_as_a_bad_key(resend):
     assert "Invalid `to` field" in message
 
 
+async def test_a_403_is_an_unverified_domain_not_a_rejected_key(resend):
+    """The same argument as the 422 above, applied to the status that gets it
+    wrong most often in practice.
+
+    `keys_service` treats 403 as an invalid key, and on `GET /domains` it is.
+    On `POST /emails` it is overwhelmingly "the domain is not verified" — and
+    because Resend verifies domains *per account*, that is this app's single
+    most likely send failure: every user of a shared platform sender has to
+    verify that domain in their own Resend account. Telling them their API
+    key was rejected sends them to replace a working credential and does not
+    mention the actual problem.
+    """
+    resend.respond_with(httpx.Response(403, json={"message": (
+        "The apply.platform.example domain is not verified. Please add and "
+        "verify your domain on https://resend.com/domains"
+    )}))
+
+    with pytest.raises(email_service.EmailSendError) as exc_info:
+        await _send(KEY_A)
+
+    message = str(exc_info.value)
+    # Not "your key is bad" — nothing here should send someone to Settings
+    # to re-enter a credential that is working fine.
+    assert "rejected your API key" not in message
+    assert "API key" not in message
+    # And it says what is actually wrong, in Resend's own words.
+    assert "domain is not verified" in message
+    assert "403" in message
+
+
+async def test_a_401_is_still_the_one_status_that_means_a_bad_key(resend):
+    """The companion to the 403 test: narrowing the set must not have
+    swallowed the case it exists for."""
+    resend.respond_with(httpx.Response(401, json={"message": "Invalid API key"}))
+
+    with pytest.raises(email_service.EmailSendError) as exc_info:
+        await _send(KEY_A)
+
+    assert "rejected your API key" in str(exc_info.value)
+
+
 async def test_a_huge_provider_error_page_is_truncated_before_it_can_be_returned(resend):
     resend.respond_with(httpx.Response(502, text="<html>" + ("Bad Gateway. " * 500) + "</html>"))
 
@@ -454,6 +495,19 @@ async def test_an_un_stripped_key_still_redacts_out_of_a_transport_error(resend)
         await _send(KEY_A + "\n")
 
     assert KEY_A not in str(exc_info.value)
+
+
+async def test_a_transport_error_is_truncated_as_well_as_redacted(resend):
+    """Every other path into `SendResult.error` is length-capped by
+    `provider_message`; this one used to redact and then hand back an
+    unbounded `httpx.HTTPError` string."""
+    resend.fail_with(httpx.ConnectError("connection reset. " * 500))
+
+    with pytest.raises(email_service.EmailSendError) as exc_info:
+        await _send(KEY_A)
+
+    assert len(str(exc_info.value)) < 400
+    assert "[truncated]" in str(exc_info.value)
 
 
 async def test_an_empty_key_is_refused_before_any_request(resend):
@@ -523,8 +577,27 @@ def test_a_blank_sender_email_is_not_a_configured_one():
 def test_with_no_user_sender_and_no_platform_sender_the_send_is_refused(monkeypatch):
     monkeypatch.setattr(email_service, "get_settings", lambda: _PlatformSettings(""))
 
-    with pytest.raises(email_service.SenderNotConfigured):
+    with pytest.raises(email_service.SenderNotConfigured) as exc_info:
         email_service.resolve_sender(_user())
+
+    # Exported, not an inline literal: this and KEY_NOT_CONFIGURED_DETAIL are
+    # both 400s, so the status code alone cannot tell a UI whether to say
+    # "add a key" or "choose a sender address". Comparing against the
+    # constants can — which only works if the text is reachable from outside.
+    assert str(exc_info.value) == email_service.SENDER_NOT_CONFIGURED_DETAIL
+
+
+def test_the_three_configuration_details_are_distinguishable_from_each_other():
+    """What Task 1.6 branches on. The two 400s in particular must never
+    collapse into the same string."""
+    details = [
+        email_service.KEY_NOT_CONFIGURED_DETAIL,
+        email_service.KEY_UNREADABLE_DETAIL,
+        email_service.SENDER_NOT_CONFIGURED_DETAIL,
+    ]
+
+    assert len(set(details)) == 3
+    assert all(detail.strip() for detail in details)
 
 
 async def test_both_modes_produce_the_from_header_they_promise(resend):
@@ -846,6 +919,112 @@ def _resend_sdk_offences(path: Path) -> list[str]:
                 ):
                     offences.append("resend.api_key = ...")
     return offences
+
+
+def test_the_two_configuration_400s_are_told_apart_by_their_exported_constants(
+    client, db, resend, monkeypatch
+):
+    """Both are 400 on the same endpoint, so a UI needs the detail text — and
+    needs it to be something it can import rather than transcribe."""
+    monkeypatch.setattr(email_service, "get_settings", lambda: _PlatformSettings(""))
+    no_key = Sender("alice@example.com")
+    no_sender = Sender("bob@example.com", resend_key=KEY_B)
+
+    first = client.post(CONFIRM_URL, json=no_key.confirm_body(), headers=no_key.headers)
+    second = client.post(CONFIRM_URL, json=no_sender.confirm_body(), headers=no_sender.headers)
+
+    assert first.status_code == second.status_code == 400
+    assert first.json()["detail"] == email_service.KEY_NOT_CONFIGURED_DETAIL
+    assert second.json()["detail"] == email_service.SENDER_NOT_CONFIGURED_DETAIL
+    assert resend.requests == []
+
+
+# ── Batch economics: encode once, and don't run forever ──
+
+
+def test_one_attachment_is_read_and_encoded_once_for_the_whole_batch(
+    client, db, resend, monkeypatch, tmp_path
+):
+    """A 30-draft batch used to re-read and re-base64 the same résumé 30
+    times, synchronously, on the event loop — a smaller copy of the stall
+    this task exists to remove."""
+    alice = Sender("alice@example.com", resend_key=KEY_A)
+    resume = tmp_path / "resume.pdf"
+    resume.write_bytes(b"%PDF-1.4 resume")
+    monkeypatch.setattr(
+        storage, "attachment_paths", lambda *, user_id: {"resume": str(resume)}
+    )
+
+    reads = []
+    real_encode = email_service.encode_attachments
+    monkeypatch.setattr(
+        email_service,
+        "encode_attachments",
+        lambda paths: (reads.append(list(paths)), real_encode(paths))[1],
+    )
+
+    body = alice.confirm_body()
+    draft = body["approved_drafts"][0]
+    draft["attach_resume"] = True
+    body["approved_drafts"] = [dict(draft, draft_id=alice.draft_id) for _ in range(5)]
+
+    response = client.post(CONFIRM_URL, json=body, headers=alice.headers)
+
+    assert response.status_code == 200, response.text
+    assert [r["status"] for r in response.json()["results"]] == ["sent"] * 5
+    # Five emails went out...
+    assert len(resend.requests) == 5
+    # ...and every one of them carried the attachment...
+    for request in resend.requests:
+        assert request.payload["attachments"][0]["filename"] == "resume.pdf"
+        assert base64.b64decode(request.payload["attachments"][0]["content"]) == b"%PDF-1.4 resume"
+    # ...but the file was read and encoded exactly once.
+    assert reads == [[str(resume)]]
+
+
+def test_a_batch_that_runs_out_of_time_reports_the_rest_rather_than_hanging(
+    client, db, resend, monkeypatch
+):
+    """Sequential sends with a 30s timeout each are 30N seconds against an
+    unresponsive Resend — long enough that a proxy kills the request and the
+    results array is lost. The budget bounds it and still tells the user
+    exactly which drafts were sent and which were never attempted."""
+    alice = Sender("alice@example.com", resend_key=KEY_A)
+    # Small enough that the first send's own fake latency exhausts it, so the
+    # first draft always goes and the rest never do.
+    monkeypatch.setattr(email_service, "BATCH_TIME_BUDGET_SECONDS", 0.001)
+
+    body = alice.confirm_body()
+    draft = body["approved_drafts"][0]
+    body["approved_drafts"] = [draft, dict(draft), dict(draft)]
+
+    response = client.post(CONFIRM_URL, json=body, headers=alice.headers)
+
+    assert response.status_code == 200, response.text
+    results = response.json()["results"]
+    assert [r["status"] for r in results] == ["sent", "failed", "failed"]
+    assert results[1]["error"] == email_service.BATCH_BUDGET_EXHAUSTED_DETAIL
+    # The crucial half: the drafts that were not attempted really were not
+    # sent, and the user is told so rather than left guessing.
+    assert len(resend.requests) == 1
+
+
+def test_a_normal_batch_is_nowhere_near_the_budget(client, db, resend):
+    alice = Sender("alice@example.com", resend_key=KEY_A)
+    body = alice.confirm_body()
+    body["approved_drafts"] = [dict(body["approved_drafts"][0]) for _ in range(4)]
+
+    response = client.post(CONFIRM_URL, json=body, headers=alice.headers)
+
+    assert [r["status"] for r in response.json()["results"]] == ["sent"] * 4
+
+
+def test_send_budget_reads_the_constant_at_construction_not_at_import(monkeypatch):
+    """A default argument would bind the constant once, at import, and make
+    the knob (and the test above) silently ineffective."""
+    monkeypatch.setattr(email_service, "BATCH_TIME_BUDGET_SECONDS", -1.0)
+
+    assert email_service.SendBudget().exhausted() is True
 
 
 def test_no_application_module_imports_the_resend_sdk_or_sets_a_global_key():
