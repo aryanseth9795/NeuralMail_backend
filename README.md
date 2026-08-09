@@ -184,7 +184,7 @@ graph TD
 - **Parallel Site Scraping**: Each job board is scraped independently via `asyncio.gather()`. A 403 error from LinkedIn won't block Indeed results
 - **Two-Layer Deduplication**:
   1. **Internal Dedup**: MD5 hash based on `job_apply_link` → `company|role|location` → `description[:100]` (cascading priority)
-  2. **Cross-Run Dedup**: Checks each hash against MongoDB `scraped_jobs` collection to avoid re-inserting jobs from previous scrapes
+  2. **Cross-Run Dedup**: Checks each hash against the caller's own MongoDB `scraped_jobs` rows to avoid re-inserting jobs from that user's previous scrapes (Task 1.5c: dedup is per-user, not global — a job stored for one user is never suppressed for another)
 - **Gemini-Powered Extraction**: For custom URLs, `BeautifulSoup` cleans the HTML, then Gemini extracts structured job listings with company, salary, location, requirements, and apply links
 - **Normalized Schema**: All jobs from all sources are converted to a unified `JobListing` schema with fields like `company_name`, `salary`, `location`, `experience_required`, `hr_email_or_number`, `job_apply_link`
 
@@ -398,8 +398,7 @@ jobber-ai/
 | `applications` | Mail | Sent application records with full metadata |
 | `reapplications` | Mail (Re-Apply) | Isolated collection for re-sent applications |
 | `form_sessions` | GForm | Form-fill sessions with Q&A pairs |
-| `form_applications` | GForm | Completed form applications |
-| `scraped_jobs` | Job Scraping | Deduplicated job listings from all boards |
+| `scraped_jobs` | Job Scraping | Job listings scraped from all boards, deduplicated per user |
 
 ---
 

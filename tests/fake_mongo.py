@@ -5,10 +5,14 @@ test_mongodb_scoping.py and the two-user isolation tests
 (test_jobs_isolation.py, test_gform_isolation.py, test_scraper_isolation.py).
 It does two jobs, and deliberately does them in one object:
 
-1. It **records** every operation (collection, kind, filter / inserted
-   document / aggregate pipeline) so the systematic scoping test can assert
-   the invariant this task exists to protect — every query filters on
-   `user_id`, every insert stamps it — with no MongoDB anywhere.
+1. It **records** every operation (collection, kind, filter / written document
+   / aggregate pipeline) so the systematic scoping test can assert the
+   invariant this task exists to protect — every query filters on `user_id`,
+   every insert stamps it, and no update `$set`s it to somebody else — with no
+   MongoDB anywhere. "Written document" covers both shapes: the document an
+   insert stores, and the `$set` body an update applies. An update records
+   *both* a filter and a document, because it has two independent ways to get
+   the owner wrong.
 2. It **actually evaluates** those filters against stored documents, so the
    two-user isolation test can drive the real HTTP routes end to end and
    observe that user A genuinely cannot reach user B's rows. A pure recorder
@@ -135,7 +139,14 @@ class DeleteResult:
 
 @dataclass
 class Operation:
-    """One recorded database call."""
+    """One recorded database call.
+
+    `filter` and `document` are not mutually exclusive. An insert has only a
+    document; a read or delete has only a filter; an **update has both** — the
+    filter that selects the row and the `$set` body that rewrites it. Code
+    reading these back must therefore branch on `kind`, not on which field
+    happens to be None (see test_mongodb_scoping._assert_operation_is_scoped).
+    """
 
     collection: str
     kind: str
@@ -237,11 +248,22 @@ class FakeCollection:
         return sum(1 for d in self.documents if _match(d, filter))
 
     async def update_one(self, filter: dict, update: dict):
-        self._database._record(Operation(self.name, "update_one", filter=filter))
         unsupported = set(update) - {"$set"}
         if unsupported:
             raise UnsupportedQuery(f"update operators {sorted(unsupported)} are not implemented")
         changes = update.get("$set") or {}
+        # Both halves are recorded, and the `document=` half is the one this
+        # call used to drop on the floor. An update has *two* places the owner
+        # can go wrong — a filter that reaches another user's row, and a `$set`
+        # that hands one of your own rows away — and recording only the filter
+        # made the second invisible to every layer of test_mongodb_scoping.py.
+        # No current writer `$set`s anything but named fields, so nothing was
+        # wrong; but a future `update_x(payload, *, user_id)` doing
+        # `{"$set": {**payload}}` would have passed the whole sweep while
+        # letting a payload `user_id` reassign the row.
+        self._database._record(
+            Operation(self.name, "update_one", filter=filter, document=dict(changes))
+        )
         for doc in self.documents:
             if _match(doc, filter):
                 modified = any(doc.get(k) != v for k, v in changes.items())

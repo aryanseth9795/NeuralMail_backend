@@ -36,6 +36,7 @@ the same technique tests/test_auth_router.py uses for modules.auth.store.
 import copy
 import inspect
 from datetime import datetime, timedelta, timezone
+from typing import NamedTuple
 
 import pytest
 
@@ -133,34 +134,75 @@ FILTER_VARIANTS: list[tuple[str, dict]] = [
     ("get_scraped_jobs", {"role": "python developer", "skip": 10, "limit": 5}),
 ]
 
+class Write(NamedTuple):
+    """One write function's poison call: the arguments to make it, and how
+    many write operations making it must produce.
+
+    `operations` is pinned because "every document written is owned by the
+    caller" says nothing about a call that writes a *document too many*. A
+    stray second insert, correctly owned, is still a bug — a duplicated row,
+    or a write to a collection the function was never meant to touch.
+    """
+
+    kwargs: dict
+    operations: int
+
+
 # Call arguments whose *caller-supplied payload* carries someone else's
-# user_id, one per write function in the module. Used twice below: to prove
-# the argument beats the payload, and to prove the writer does not edit the
-# caller's dicts. Kept separate from CALL_TABLE because these are not a second
-# inventory — test_every_write_function_is_poison_tested discovers the real
-# list of writers by running CALL_TABLE and asserts this table matches it, so
-# a new writer cannot be added without landing here too.
-POISONED_WRITES: dict[str, dict] = {
-    "save_batch": {
-        # save_batch builds its own document rather than splatting a caller
-        # dict, so the poison has to go where a caller dict actually reaches
-        # it: inside `drafts`. The assertion is that nothing is ever lifted
-        # out of there into the owner slot.
-        "batch_id": BATCH_ID,
-        "drafts": [{"draft_id": "d1", "user_id": OTHER_USER_ID}],
-    },
-    "save_application": {"record": {"user_id": OTHER_USER_ID, "company_name": "Acme"}},
-    "save_reapplication": {"record": {"user_id": OTHER_USER_ID, "company_name": "Acme"}},
-    "save_form_session": {
-        "preview_id": PREVIEW_ID,
-        "data": {"user_id": OTHER_USER_ID, "form_url": "https://forms.example.com/x"},
-    },
-    "save_scraped_jobs": {
-        "jobs": [
-            {"user_id": OTHER_USER_ID, "job_hash": JOB_HASH, "company_name": "Acme"},
-            {"user_id": OTHER_USER_ID, "job_hash": "0" * 32, "company_name": "Globex"},
-        ]
-    },
+# user_id, one per write function in the module — where "write" means insert
+# *or* update. Used twice below: to prove the argument beats the payload, and
+# to prove the writer does not edit the caller's dicts. Kept separate from
+# CALL_TABLE because these are not a second inventory —
+# test_every_write_function_is_poison_tested discovers the real list of
+# writers by running CALL_TABLE and asserts this table matches it, so a new
+# writer cannot be added without landing here too.
+POISONED_WRITES: dict[str, Write] = {
+    "save_batch": Write(
+        {
+            # save_batch builds its own document rather than splatting a caller
+            # dict, so the poison has to go where a caller dict actually reaches
+            # it: inside `drafts`. The assertion is that nothing is ever lifted
+            # out of there into the owner slot.
+            "batch_id": BATCH_ID,
+            "drafts": [{"draft_id": "d1", "user_id": OTHER_USER_ID}],
+        },
+        1,
+    ),
+    "save_application": Write({"record": {"user_id": OTHER_USER_ID, "company_name": "Acme"}}, 1),
+    "save_reapplication": Write({"record": {"user_id": OTHER_USER_ID, "company_name": "Acme"}}, 1),
+    "save_form_session": Write(
+        {
+            "preview_id": PREVIEW_ID,
+            "data": {"user_id": OTHER_USER_ID, "form_url": "https://forms.example.com/x"},
+        },
+        1,
+    ),
+    "save_scraped_jobs": Write(
+        {
+            "jobs": [
+                {"user_id": OTHER_USER_ID, "job_hash": JOB_HASH, "company_name": "Acme"},
+                {"user_id": OTHER_USER_ID, "job_hash": "0" * 32, "company_name": "Globex"},
+            ]
+        },
+        2,
+    ),
+    # The three updaters. They reach this table because an update's `$set` body
+    # is a written document too — the fake records it, so the discovery below
+    # classifies them as writers automatically rather than by anyone
+    # remembering. Only `update_batch_drafts` actually carries a poisoned
+    # `user_id`, nested in `drafts` the same way save_batch's poison is nested —
+    # `update_batch_status` and `update_application_status` take nothing but a
+    # scalar `status` string, so there is no dict in their payload for a
+    # `user_id` to hide in at all, and they are here only so the derived-writer
+    # check above has something to match against. Today all three `$set` only
+    # *named* fields, so no payload could reach the owner slot regardless of
+    # which of these three actually carries one; the moment one is rewritten as
+    # `{"$set": {**payload}}`, the poison bites.
+    "update_batch_status": Write({"batch_id": BATCH_ID, "status": "completed"}, 1),
+    "update_batch_drafts": Write(
+        {"batch_id": BATCH_ID, "drafts": [{"draft_id": "d1", "user_id": OTHER_USER_ID}]}, 1
+    ),
+    "update_application_status": Write({"app_id": APP_ID, "status": "rejected"}, 1),
 }
 
 
@@ -208,7 +250,51 @@ def _discovered_functions() -> set[str]:
     }
 
 
+# The two operations that create a document outright. Everything else that
+# carries one is an update, whose document is a `$set` body — a different
+# question, answered by _assert_document_owner below.
+INSERT_KINDS = frozenset({"insert_one", "insert_many"})
+
+
+def _is_write(operation) -> bool:
+    """Anything that puts field values into the database. Inserts and updates
+    both qualify: an update is not a read that happens to write, it is a write
+    whose payload can carry an owner just as an insert's can."""
+    return operation.document is not None
+
+
+def _assert_document_owner(operation, user_id: str) -> None:
+    """The owner rule for a written document, in both shapes it arrives in.
+
+    An **insert** must stamp the caller: a row with no `user_id` is unowned and
+    every scoped query will miss it forever.
+
+    An **update's `$set` body** must not *re*assign one. Absent is the correct
+    and normal case — ownership was settled at insert. Present-and-equal is a
+    harmless no-op. Present-and-different is the interesting one: it hands a
+    row the caller legitimately owns to another account, which no filter can
+    prevent, because the filter matched perfectly.
+    """
+    if operation.kind in INSERT_KINDS:
+        assert operation.document.get("user_id") == user_id, (
+            f"{operation.kind} into {operation.collection} stored no user_id "
+            f"(document: {operation.document!r}) — the row would be unowned"
+        )
+    else:
+        assert operation.document.get("user_id", user_id) == user_id, (
+            f"{operation.kind} on {operation.collection} $sets user_id to "
+            f"{operation.document.get('user_id')!r} (body: {operation.document!r}) — "
+            "that gives one of the caller's own rows away to another account"
+        )
+
+
 def _assert_operation_is_scoped(operation, user_id: str) -> None:
+    """Note the deliberate lack of an `elif` between the filter check and the
+    document check. An update has **both**, and they answer different
+    questions — "can I reach this row" and "what am I writing into it". An
+    earlier version branched on `document is not None` and so silently stopped
+    checking the filter the moment updates started recording a body.
+    """
     if operation.kind == "aggregate":
         matches = [stage["$match"] for stage in operation.pipeline if "$match" in stage]
         assert matches, (
@@ -219,21 +305,28 @@ def _assert_operation_is_scoped(operation, user_id: str) -> None:
             f"aggregate on {operation.collection} never $matches on the caller's "
             f"user_id: {operation.pipeline!r}"
         )
-    elif operation.document is not None:
-        assert operation.document.get("user_id") == user_id, (
-            f"{operation.kind} into {operation.collection} stored no user_id "
-            f"(document: {operation.document!r}) — the row would be unowned"
-        )
-    else:
+        return
+
+    if operation.filter is not None:
         assert operation.filter.get("user_id") == user_id, (
             f"{operation.kind} on {operation.collection} is not scoped to the "
             f"caller (filter: {operation.filter!r})"
         )
+    if operation.document is not None:
+        _assert_document_owner(operation, user_id)
 
 
 async def _call_and_collect(monkeypatch, name: str, kwargs: dict, user_id: str = USER_ID):
     db = install_fake_db(monkeypatch)
     function = getattr(mongodb, name)
+
+    # Deep-copied because tests/fake_mongo.py reproduces the driver's habit of
+    # writing the generated `_id` into the caller's dict in place. Every writer
+    # copies before inserting, so nothing mutates CALL_TABLE today — but the
+    # day one stops, an `_id` would settle into a shared nested payload here
+    # and leak into every later test in file order, as a failure nowhere near
+    # its cause.
+    kwargs = copy.deepcopy(kwargs)
 
     if inspect.isasyncgenfunction(function):
         # Drained rather than awaited, so a streaming reader added later can go
@@ -342,20 +435,29 @@ async def test_every_write_function_is_poison_tested(monkeypatch):
     stops growing.
 
     So the list is derived instead. Every CALL_TABLE entry is run against the
-    recording fake and anything that inserts a document is, by definition, a
-    write function and must appear in POISONED_WRITES below.
+    recording fake, and anything that writes a document — an insert's document
+    or an update's `$set` body, `_is_write` does not distinguish — is by
+    definition a write function and must appear in POISONED_WRITES below.
+
+    Reaching updates was a second round of exactly the same lesson. This test
+    shipped deriving from `operation.document`, which sounded exhaustive, while
+    the fake recorded nothing but the *filter* for `update_one` — so the three
+    updaters were classified as reads and the derivation quietly returned five
+    names instead of eight. A discovery rule is only as wide as what the
+    recorder records.
     """
     writers = set()
     for name, kwargs in CALL_TABLE.items():
         db = await _call_and_collect(monkeypatch, name, kwargs)
-        if any(operation.document is not None for operation in db.operations):
+        if any(_is_write(operation) for operation in db.operations):
             writers.add(name)
 
     assert writers == set(POISONED_WRITES), (
         f"writers discovered by running CALL_TABLE: {sorted(writers)}; "
         f"writers covered by POISONED_WRITES: {sorted(POISONED_WRITES)}. "
-        "Every function that inserts a document must be poison-tested — add it "
-        "to POISONED_WRITES with a payload carrying OTHER_USER_ID."
+        "Every function that inserts a document or $sets one must be "
+        "poison-tested — add it to POISONED_WRITES with a payload carrying "
+        "OTHER_USER_ID."
     )
 
 
@@ -366,24 +468,30 @@ async def test_writes_take_user_id_from_the_argument_not_the_payload(monkeypatch
 
     If it could, any request field that reaches a stored record — a scraped
     row, a form answer, an application draft — becomes a way to write into
-    somebody else's account. Every document the call inserts is checked, not
-    just the first, so a batch insert cannot smuggle an unowned row in behind
-    a correctly-owned one.
+    somebody else's account. For an update the damage runs the other way and
+    is easy to overlook: the filter matches perfectly, because the row really
+    is the caller's, and the `$set` then signs it over to someone else.
+
+    Every document the call writes is checked, not just the first, so a batch
+    insert cannot smuggle an unowned row in behind a correctly-owned one — and
+    the *number* of writes is pinned too, so it cannot smuggle one in behind a
+    correctly-owned one either.
     """
     db = install_fake_db(monkeypatch)
+    write = POISONED_WRITES[name]
 
     # Deep-copied because the next test proves writers *don't* mutate their
     # arguments — and a writer that does must not be able to corrupt the
     # shared table on its way to failing that one.
-    await getattr(mongodb, name)(**copy.deepcopy(POISONED_WRITES[name]), user_id=USER_ID)
+    await getattr(mongodb, name)(**copy.deepcopy(write.kwargs), user_id=USER_ID)
 
-    inserts = [op for op in db.operations if op.document is not None]
-    assert inserts, f"{name} inserted nothing — POISONED_WRITES[{name!r}] is not exercising it"
-    for insert in inserts:
-        assert insert.document["user_id"] == USER_ID, (
-            f"{name} let a user_id from its payload win over the argument "
-            f"(document: {insert.document!r})"
-        )
+    writes = [op for op in db.operations if _is_write(op)]
+    assert len(writes) == write.operations, (
+        f"{name} issued {len(writes)} write operation(s), expected "
+        f"{write.operations}: {[(op.kind, op.collection) for op in writes]}"
+    )
+    for operation in writes:
+        _assert_document_owner(operation, USER_ID)
 
 
 @pytest.mark.parametrize("name", sorted(POISONED_WRITES))
@@ -396,11 +504,11 @@ async def test_writes_do_not_mutate_the_callers_payload(monkeypatch, name):
     reproduces that in-place injection on purpose, so this assertion has
     something real to catch."""
     install_fake_db(monkeypatch)
-    payload = copy.deepcopy(POISONED_WRITES[name])
+    payload = copy.deepcopy(POISONED_WRITES[name].kwargs)
 
     await getattr(mongodb, name)(**payload, user_id=USER_ID)
 
-    assert payload == POISONED_WRITES[name], f"{name} modified the arguments it was given"
+    assert payload == POISONED_WRITES[name].kwargs, f"{name} modified the arguments it was given"
 
 
 # ── 5. The by-id lookups: another user's row is simply not there ──
