@@ -23,6 +23,12 @@ async def check_duplicate(state: DraftState) -> dict:
     if state.get("error"):
         return {"is_duplicate": False}
 
+    # Read outside the try on purpose. Inside it, a state missing `user_id`
+    # would be swallowed by the `except` below and reported as "no duplicate"
+    # — deduplication silently switched off, which is precisely the failure
+    # this scoping is supposed to make impossible to have quietly.
+    user_id = state["user_id"]
+
     try:
         job_info = state["job_info"]
         job_text = (
@@ -32,7 +38,9 @@ async def check_duplicate(state: DraftState) -> dict:
         )
         # Assuming vectorstore is sync
         import asyncio
-        duplicate = await asyncio.to_thread(vectorstore.check_duplicate, job_text)
+        duplicate = await asyncio.to_thread(
+            vectorstore.check_duplicate, job_text, user_id=user_id
+        )
 
         if duplicate:
             llm_eval = await llm_service.evaluate_duplicate(
@@ -62,6 +70,13 @@ async def check_duplicate(state: DraftState) -> dict:
 async def fetch_profile_context(state: DraftState) -> dict:
     """Node 3: Retrieve relevant profile chunks via RAG."""
     import asyncio
+
+    # Outside the try for the same reason as check_duplicate above: the
+    # `except` here degrades to an empty profile context, so a missing
+    # `user_id` would show up as a bland, un-personalised cover email rather
+    # than as an error anyone would notice.
+    user_id = state["user_id"]
+
     try:
         job_info = state["job_info"]
         query = (
@@ -69,7 +84,7 @@ async def fetch_profile_context(state: DraftState) -> dict:
             f"{job_info.get('requirements', '')} "
             f"{job_info.get('description', '')}"
         )
-        chunks = await asyncio.to_thread(vectorstore.query_profile, query, k=5)
+        chunks = await asyncio.to_thread(vectorstore.query_profile, query, k=5, user_id=user_id)
         context = "\n\n---\n\n".join(chunks) if chunks else "No profile data available."
         return {"profile_context": context}
     except Exception as e:

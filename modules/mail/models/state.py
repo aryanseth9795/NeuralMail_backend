@@ -15,6 +15,12 @@ class DraftState(TypedDict):
     # concurrent runs for different users must never share it (Task 1.3).
     # Populated where the graph is invoked (modules/mail/routers/apply.py).
     gemini_api_key: str
+    # The user this graph run belongs to, carried for exactly the same reason
+    # and populated at exactly the same place as gemini_api_key above (Task
+    # 1.5d). The two ChromaDB nodes — check_duplicate and
+    # fetch_profile_context — read per-user collections, so a run that lost
+    # this would either read nobody's data or, worse, somebody else's.
+    user_id: str
 
     # After extraction
     job_info: Optional[dict]

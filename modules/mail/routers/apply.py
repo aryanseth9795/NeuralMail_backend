@@ -102,6 +102,11 @@ async def apply_unified(
                 "images_b64": segment_images,
                 "job_text": job_text,
                 "gemini_api_key": api_key,
+                # Pinned into the state at invocation for the same reason
+                # gemini_api_key is (Task 1.3): the graph's ChromaDB nodes
+                # must read the *caller's* profile and dedup history, and
+                # concurrent runs for different users share this process.
+                "user_id": user_id,
                 "job_info": None,
                 "is_duplicate": False,
                 "duplicate_details": None,
@@ -153,7 +158,9 @@ async def apply_regenerate(
     drafts_json = json.dumps(drafts_list, indent=2)
     combined_query = " ".join([d.get("job_info", {}).get("role", "") for d in drafts_list])
     try:
-        chunks = await asyncio.to_thread(vectorstore.query_profile, combined_query, k=5)
+        chunks = await asyncio.to_thread(
+            vectorstore.query_profile, combined_query, k=5, user_id=user_id
+        )
         profile_context = "\n\n---\n\n".join(chunks) if chunks else ""
     except Exception:
         profile_context = ""
@@ -224,7 +231,9 @@ async def apply_confirm(request: ConfirmRequest, current_user: dict = Depends(ge
                 attachment_paths=attachments or None,
             )
             try:
-                await asyncio.to_thread(vectorstore.log_application, job_info, draft_id)
+                await asyncio.to_thread(
+                    vectorstore.log_application, job_info, draft_id, user_id=user_id
+                )
             except Exception as e:
                 print(f"Warning: ChromaDB log failed: {e}")
             try:

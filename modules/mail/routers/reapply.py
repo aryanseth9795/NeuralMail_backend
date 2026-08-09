@@ -38,7 +38,9 @@ router = APIRouter(tags=["ReApply"])
 _SEMAPHORE = asyncio.Semaphore(5)
 
 
-async def _redraft_single(api_key: str, app: dict, semaphore: asyncio.Semaphore) -> ReapplyDraft:
+async def _redraft_single(
+    api_key: str, app: dict, semaphore: asyncio.Semaphore, *, user_id: str
+) -> ReapplyDraft:
     """Re-draft a single application using existing profile RAG + LLM generation.
 
     Skips extraction and duplicate check — job info already exists in DB.
@@ -60,7 +62,9 @@ async def _redraft_single(api_key: str, app: dict, semaphore: asyncio.Semaphore)
             # RAG profile context (ChromaDB — no LLM call)
             query = f"{job_info['role']} {job_info['description']}"
             try:
-                chunks = await asyncio.to_thread(vectorstore.query_profile, query, k=5)
+                chunks = await asyncio.to_thread(
+                    vectorstore.query_profile, query, k=5, user_id=user_id
+                )
                 profile_context = "\n\n---\n\n".join(chunks) if chunks else ""
             except Exception as e:
                 print(f"Warning: Profile RAG failed for {original_app_id}: {e}")
@@ -132,7 +136,7 @@ async def reapply_draft(request: ReapplyRequest, current_user: dict = Depends(ge
     # Process all concurrently, capped at 5 via semaphore
     semaphore = asyncio.Semaphore(5)
     api_key = get_gemini_api_key()
-    tasks = [_redraft_single(api_key, app, semaphore) for app in apps]
+    tasks = [_redraft_single(api_key, app, semaphore, user_id=user_id) for app in apps]
     drafts: List[ReapplyDraft] = await asyncio.gather(*tasks)
 
     batch_id = str(uuid.uuid4())

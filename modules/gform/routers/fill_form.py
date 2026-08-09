@@ -4,13 +4,11 @@ Both routes are behind `Depends(get_current_user)` (Task 1.5b) and every
 session they read or write is scoped to `str(current_user["_id"])`, the same
 convention shared/mongodb.py documents for the mail module.
 
-This does not make `fill_form` fully tenant-isolated: `vectorstore.query_profile`
-below reads from a process-wide singleton shared across every user (see
-shared/vectorstore.py, frozen until Phase 1.4), so one user's profile content
-can still surface in another user's generated answers even though the Mongo
-session it gets stamped into is correctly scoped. Scoping the storage layer
-and isolating the vector store are separate fixes; only the former is this
-task's job.
+`vectorstore.query_profile` below used to read from a process-wide singleton
+shared across every user, so one user's profile content could surface in
+another user's generated answers even though the Mongo session it got stamped
+into was correctly scoped. Task 1.5d closed that: the call now names the
+caller and reads that caller's own ChromaDB collection.
 
 Auth here also breaks `frontend/neural-mailer-extension/`, which calls
 POST /fill-form with no Authorization header — a separate repo, updated on
@@ -86,7 +84,9 @@ async def fill_form(
 
     # Fetch profile context from ChromaDB
     context_query = f"Experience and skills for role {role} at {company}"
-    chunks = await asyncio.to_thread(vectorstore.query_profile, context_query, k=8)
+    chunks = await asyncio.to_thread(
+        vectorstore.query_profile, context_query, k=8, user_id=user_id
+    )
     context = "\n\n---\n\n".join(chunks) if chunks else "No specific profile context."
 
     # Call the batch API

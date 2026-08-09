@@ -6,9 +6,8 @@ résumé, list the uploaded files, delete them, or re-ingest the profile — and
 because both the upload directory and the ChromaDB collection were global,
 each of those acted on *everyone's* data at once.
 
-Uploads now live under `./uploads/{user_id}/` (`shared/storage.py`). The
-ChromaDB collection the two vectorstore calls below reach is still the shared,
-process-wide one — that is the second half of Task 1.5d, in the next commit.
+Uploads now live under `./uploads/{user_id}/` (`shared/storage.py`) and the
+profile chunks in a per-user ChromaDB collection (`shared/vectorstore.py`).
 Response shapes are unchanged: Task 1.6 builds against them.
 """
 
@@ -49,8 +48,9 @@ def _parse_uploaded_file(content: bytes, filename: str) -> List[dict]:
 
 @router.get("/profile/status")
 async def profile_status(current_user: dict = Depends(get_current_user)):
+    user_id = str(current_user["_id"])
     try:
-        status = await asyncio.to_thread(vectorstore.get_profile_status)
+        status = await asyncio.to_thread(vectorstore.get_profile_status, user_id=user_id)
     except Exception as e:
         return {"status": "error", "chunks": 0, "sources": [], "message": str(e)}
 
@@ -121,7 +121,7 @@ async def ingest_profile_docs(
     if not chunks:
         return {"status": "warning", "message": "No parseable content found.", "chunks_ingested": 0, "sources": []}
 
-    count = await asyncio.to_thread(vectorstore.ingest_profile, chunks)
+    count = await asyncio.to_thread(vectorstore.ingest_profile, chunks, user_id=user_id)
     sources = list({c["metadata"]["source"] for c in chunks})
     return {"status": "success", "message": f"Profile updated: {count} chunks from {len(sources)} file(s).",
             "chunks_ingested": count, "sources": sources, "skipped": skipped}

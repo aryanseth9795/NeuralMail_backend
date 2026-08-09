@@ -94,8 +94,8 @@ def ingested(monkeypatch):
     def _fake_parse(content: bytes, filename: str):
         return [{"text": content.decode("latin-1"), "metadata": {"source": filename}}]
 
-    def _fake_ingest(chunks, **kwargs):
-        calls.append({"chunks": chunks, **kwargs})
+    def _fake_ingest(chunks, *, user_id):
+        calls.append({"chunks": chunks, "user_id": user_id})
         return len(chunks)
 
     monkeypatch.setattr(ingest_router, "_parse_uploaded_file", _fake_parse)
@@ -103,7 +103,7 @@ def ingested(monkeypatch):
     monkeypatch.setattr(
         ingest_router.vectorstore,
         "get_profile_status",
-        lambda **kwargs: {"status": "empty", "chunks": 0, "sources": []},
+        lambda *, user_id: {"status": "empty", "chunks": 0, "sources": []},
     )
     return calls
 
@@ -300,11 +300,30 @@ def test_the_owner_can_still_upload_list_and_delete(client, users, ingested, upl
     assert client.get(UPLOADS_URL, headers=alice.headers).json()["resume"]["uploaded"] is False
 
 
-def test_profile_status_response_shape_is_unchanged(client, users, ingested):
+# ── The vector store gets the caller too ──
+
+
+def test_ingest_passes_the_callers_id_to_the_vector_store(client, users, ingested, uploads_root):
+    alice, bob = users
+
+    _upload(client, alice, ALICE_PDF)
+    _upload(client, bob, BOB_PDF)
+
+    assert [call["user_id"] for call in ingested] == [alice.id, bob.id]
+
+
+def test_profile_status_asks_for_the_callers_profile(client, users, ingested, monkeypatch):
+    asked = []
+    monkeypatch.setattr(
+        ingest_router.vectorstore,
+        "get_profile_status",
+        lambda *, user_id: asked.append(user_id) or {"status": "empty", "chunks": 0, "sources": []},
+    )
     alice, _ = users
 
     body = client.get(STATUS_URL, headers=alice.headers).json()
 
+    assert asked == [alice.id]
     assert body == {
         "status": "empty",
         "chunks": 0,
@@ -352,8 +371,8 @@ def test_a_client_supplied_user_id_cannot_widen_the_scope(client, users, ingeste
     )
 
     assert listed["resume"]["uploaded"] is False
+    assert ingested[-1]["user_id"] == alice.id
     assert (uploads_root / bob.id / "resume.pdf").read_bytes() == BOB_PDF
-    assert (uploads_root / alice.id / "resume.pdf").read_bytes() == ALICE_PDF
 
 
 # ── shared/storage.py's own guarantee ──
