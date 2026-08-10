@@ -71,9 +71,21 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+from pathlib import Path
 from typing import Optional
 
-from shared.mongodb import get_db
+# Python puts *this file's own directory* (scripts/) on sys.path[0] when the
+# script is run by path, which is how the docstring above says to run it — so
+# `shared` is not importable without help. The test suite never saw this:
+# pytest.ini sets `pythonpath = .`, handing the tests a backend root that the
+# operator's actual command line does not get. Put the root on the path here,
+# before the first first-party import, so the documented invocation works on
+# its own terms.
+_BACKEND_ROOT = Path(__file__).resolve().parent.parent
+if str(_BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_ROOT))
+
+from shared.mongodb import get_db  # noqa: E402 — must follow the sys.path bootstrap above
 
 # The four collections that carry real, user-facing history from before
 # user_id scoping existed — each reachable through a real, scoped list/GET

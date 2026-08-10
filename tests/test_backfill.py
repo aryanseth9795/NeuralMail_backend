@@ -16,7 +16,11 @@ tests/test_mongodb_scoping.py uses.
 """
 
 import copy
+import os
+import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from bson import ObjectId
 
@@ -71,6 +75,36 @@ def test_apply_flag_opts_into_writing():
 def test_user_id_flag_is_captured():
     args = _parse_args(["--user-id", "abc123"])
     assert args.user_id == "abc123"
+
+
+def test_the_documented_invocation_actually_runs():
+    """`python scripts/backfill_user_id.py` must import.
+
+    Running a file by path puts *its own directory* (scripts/) on sys.path[0],
+    not the backend root — so `from shared.mongodb import get_db` fails with
+    ModuleNotFoundError unless the script puts the root there itself. Every
+    other test in this file missed that because pytest.ini sets
+    `pythonpath = .`, handing the suite a root the real invocation never gets.
+
+    `--help` returns inside _parse_args, well before main() calls get_db(), so
+    this stays inside the suite's hard constraint of never reaching a real
+    MongoDB. PYTHONPATH is stripped so an operator's shell can't supply the
+    very thing being tested for.
+    """
+    backend_root = Path(__file__).resolve().parents[1]
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+
+    result = subprocess.run(
+        [sys.executable, os.path.join("scripts", "backfill_user_id.py"), "--help"],
+        cwd=str(backend_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert "ModuleNotFoundError" not in result.stderr, result.stderr
+    assert result.returncode == 0, result.stderr
 
 
 # ── Dry run writes nothing ──
