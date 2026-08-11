@@ -19,6 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 
 from modules.auth import keys_service
 from modules.auth.deps import get_current_user, get_gemini_api_key
+from modules.auth.onboarding import require_onboarded
 from modules.mail.services import llm as llm_service
 from shared import storage, vectorstore
 # Module import, not `from ... import send_email` — see the matching comment
@@ -146,7 +147,11 @@ async def _redraft_single(
             )
 
 
-@router.post("/reapply/draft", response_model=ReapplyBatchResponse)
+@router.post(
+    "/reapply/draft",
+    response_model=ReapplyBatchResponse,
+    dependencies=[Depends(require_onboarded)],
+)
 async def reapply_draft(request: ReapplyRequest, current_user: dict = Depends(get_current_user)):
     """Phase 1: Fetch the caller's applications in a date range and re-draft cover emails.
 
@@ -215,7 +220,11 @@ async def reapply_draft(request: ReapplyRequest, current_user: dict = Depends(ge
     )
 
 
-@router.post("/reapply/confirm", response_model=ReapplyConfirmResponse)
+@router.post(
+    "/reapply/confirm",
+    response_model=ReapplyConfirmResponse,
+    dependencies=[Depends(require_onboarded)],
+)
 async def reapply_confirm(
     request: ReapplyConfirmRequest, current_user: dict = Depends(get_current_user)
 ):

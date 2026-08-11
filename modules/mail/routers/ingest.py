@@ -11,7 +11,7 @@ profile chunks in a per-user ChromaDB collection (`shared/vectorstore.py`).
 Response shapes are unchanged: Task 1.6 builds against them.
 """
 
-from fastapi import APIRouter, Depends, UploadFile, File
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from typing import List, Optional
 import asyncio
 import tempfile
@@ -87,6 +87,98 @@ async def delete_uploaded_file(file_type: str, current_user: dict = Depends(get_
         os.remove(path)
         return {"status": "success", "message": f"{file_type} deleted"}
     return {"status": "warning", "message": f"No {file_type} found to delete"}
+
+
+def _reingest_from_disk(user_id: str) -> tuple[int, List[str]]:
+    """Rebuild the caller's profile collection from every PDF currently in
+    their upload directory. Returns `(chunks_ingested, sources)`.
+
+    This exists because `vectorstore.ingest_profile` is a **full refresh** — it
+    deletes and re-creates the collection (see its own comment on why: a
+    delete-by-ids + add leaves stale embeddings in ChromaDB's cached HNSW
+    index). Handing it the chunks of a single freshly uploaded file would
+    therefore erase every other document the user has ingested. Uploading a
+    cover letter would silently wipe the résumé the letters are written from.
+
+    So a single-file upload re-reads the whole directory and ingests the union.
+    The invariant that buys: the collection always reflects what is on disk.
+    """
+    directory = storage.ensure_user_uploads_dir(user_id=user_id)
+    chunks: List[dict] = []
+    for name in sorted(os.listdir(directory)):
+        path = os.path.join(directory, name)
+        if not os.path.isfile(path):
+            continue
+        with open(path, "rb") as handle:
+            chunks.extend(_parse_uploaded_file(handle.read(), name))
+    if not chunks:
+        return 0, []
+    count = vectorstore.ingest_profile(chunks, user_id=user_id)
+    return count, sorted({c["metadata"]["source"] for c in chunks})
+
+
+@router.post("/profile/uploads/{file_type}")
+async def upload_canonical_file(
+    file_type: str,
+    file: UploadFile = File(...),
+    current_user: dict = Depends(get_current_user),
+):
+    """Store one document under its **canonical** name, then re-ingest.
+
+    `POST /profile/uploads/resume` files the upload as the caller's résumé
+    whatever they happened to call it locally — the destination comes from
+    `storage.CANONICAL_FILENAMES`, keyed by the `file_type` in the path.
+
+    `shared/storage.py:save_upload` cannot do this: it infers the destination
+    from the *client's own filename*, treating a PDF as the résumé only when
+    that name happens to contain "resume" or "cv". A file named after its
+    owner and the year, uploaded through `/ingest`, is stored under its own
+    name instead — so `attachment_paths()["resume"]` stays None, no résumé is
+    ever attached to an outgoing application, and the onboarding résumé step
+    can never be satisfied. The user is given no indication of any of this.
+
+    `/ingest` keeps its filename-sniffing behaviour: it is legitimately a bulk
+    "here is everything about me" call where the caller has not said what each
+    file is. This route is the opposite — the caller states the kind in the
+    path — so it does not need to guess and must not.
+    """
+    if file_type not in storage.CANONICAL_FILENAMES:
+        raise HTTPException(
+            status_code=400, detail="file_type must be 'resume' or 'cover_letter'"
+        )
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty")
+
+    # PDF only, and rejected rather than quietly accepted. Both canonical names
+    # end in `.pdf` and `storage.attachment_paths` only ever looks for those,
+    # so writing a .docx under one of them would produce a file that gets
+    # attached to real outbound mail and cannot be opened by the recipient.
+    if not (file.filename or "").lower().endswith(".pdf"):
+        raise HTTPException(
+            status_code=400,
+            detail="Only PDF files can be stored as a résumé or cover letter.",
+        )
+
+    user_id = str(current_user["_id"])
+    destination = storage.user_file_path(
+        storage.CANONICAL_FILENAMES[file_type], user_id=user_id
+    )
+    storage.ensure_user_uploads_dir(user_id=user_id)
+    with open(destination, "wb") as handle:
+        handle.write(content)
+
+    chunks_ingested, sources = await asyncio.to_thread(_reingest_from_disk, user_id)
+    return {
+        "status": "success",
+        "message": f"{file_type} saved: {chunks_ingested} chunks from {len(sources)} file(s).",
+        "file_type": file_type,
+        "filename": storage.CANONICAL_FILENAMES[file_type],
+        "size_bytes": len(content),
+        "chunks_ingested": chunks_ingested,
+        "sources": sources,
+    }
 
 
 @router.post("/ingest")

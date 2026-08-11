@@ -26,6 +26,23 @@ async def get_job_stats(current_user: dict = Depends(get_current_user)):
     return await mongodb.get_dashboard_stats(user_id=str(current_user["_id"]))
 
 
+@router.get("/jobs/analytics")
+async def get_analytics(
+    days: int = Query(90, ge=0, le=365),
+    current_user: dict = Depends(get_current_user),
+):
+    """Time series, funnel, and rollups for the dashboard. `days=0` = all time.
+
+    Declared above `/jobs/{app_id}`, like `/jobs/stats` is, because FastAPI
+    matches in declaration order — registered after it, this path would be
+    swallowed by the path parameter and arrive as a lookup for an application
+    whose id is the literal string "analytics".
+    """
+    return await mongodb.get_application_analytics(
+        user_id=str(current_user["_id"]), days=days
+    )
+
+
 @router.get("/jobs")
 async def list_jobs(
     skip: int = Query(0, ge=0),

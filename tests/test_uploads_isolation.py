@@ -141,6 +141,121 @@ def _upload(client, user: User, content: bytes, filename: str = "my_resume.pdf")
     )
 
 
+def _upload_canonical(client, user: User, content: bytes, *, file_type="resume", filename):
+    return client.post(
+        f"{UPLOADS_URL}/{file_type}",
+        files=[("file", (filename, content, "application/pdf"))],
+        headers=user.headers,
+    )
+
+
+# ── POST /profile/uploads/{file_type}: the canonical filing route ──
+#
+# `/ingest` infers a document's kind from the *client's own filename*, mapping
+# a PDF to the résumé slot only when that name happens to contain "resume" or
+# "cv". This route is told the kind in the path, so it does not guess — which
+# is what makes the onboarding résumé step satisfiable by a file the user
+# named after themselves.
+
+
+def test_a_resume_named_anything_still_lands_in_the_resume_slot(client, users, ingested):
+    alice, _ = users
+
+    response = _upload_canonical(client, alice, b"%PDF cv bytes", filename="Alice_2026_final.pdf")
+
+    assert response.status_code == 200
+    assert response.json()["file_type"] == "resume"
+    listed = client.get(UPLOADS_URL, headers=alice.headers).json()
+    assert listed["resume"]["uploaded"] is True, (
+        "a file whose name contains neither 'resume' nor 'cv' must still be filed "
+        "as the résumé when the route was told that is what it is"
+    )
+
+
+def test_the_same_file_through_ingest_does_not_land_in_the_slot(client, users, ingested):
+    """The bug this route exists for, pinned from the other side. If this ever
+    starts passing by filing the résumé anyway, `/ingest` grew kind-inference
+    and this route's reason to exist should be re-examined."""
+    alice, _ = users
+
+    _upload(client, alice, b"%PDF cv bytes", filename="Alice_2026_final.pdf")
+
+    listed = client.get(UPLOADS_URL, headers=alice.headers).json()
+    assert listed["resume"]["uploaded"] is False
+
+
+def test_one_users_canonical_upload_is_invisible_to_another(client, users, ingested):
+    alice, bob = users
+
+    _upload_canonical(client, alice, b"%PDF alice", filename="a.pdf")
+
+    assert client.get(UPLOADS_URL, headers=bob.headers).json()["resume"]["uploaded"] is False
+    assert [call["user_id"] for call in ingested] == [alice.id]
+
+
+def test_uploading_a_cover_letter_does_not_wipe_the_resume(client, users, ingested):
+    """`vectorstore.ingest_profile` is a full refresh — it deletes and
+    re-creates the collection. Handing it only the newly uploaded file's
+    chunks would erase the résumé the letters are written from, silently."""
+    alice, _ = users
+    _upload_canonical(client, alice, b"%PDF resume text", filename="r.pdf")
+
+    _upload_canonical(client, alice, b"%PDF cover text", file_type="cover_letter", filename="c.pdf")
+
+    listed = client.get(UPLOADS_URL, headers=alice.headers).json()
+    assert listed["resume"]["uploaded"] is True
+    assert listed["cover_letter"]["uploaded"] is True
+    last_ingest = ingested[-1]["chunks"]
+    assert {chunk["text"] for chunk in last_ingest} == {"%PDF resume text", "%PDF cover text"}, (
+        "the re-ingest must carry every document on disk, not just the new one"
+    )
+
+
+def test_a_second_upload_replaces_rather_than_accumulates(client, users, ingested):
+    alice, _ = users
+    _upload_canonical(client, alice, b"%PDF first", filename="first.pdf")
+
+    _upload_canonical(client, alice, b"%PDF second", filename="second.pdf")
+
+    assert {chunk["text"] for chunk in ingested[-1]["chunks"]} == {"%PDF second"}
+
+
+def test_an_unknown_file_type_is_rejected(client, users, ingested):
+    alice, _ = users
+
+    response = _upload_canonical(client, alice, b"%PDF x", file_type="passport", filename="p.pdf")
+
+    assert response.status_code == 400
+
+
+def test_a_non_pdf_is_rejected_rather_than_stored_under_a_pdf_name(client, users, ingested):
+    """Both canonical names end in .pdf and `attachment_paths` only looks for
+    those, so a .docx written there would be attached to real outbound mail
+    and be unopenable by the recipient."""
+    alice, _ = users
+
+    response = _upload_canonical(client, alice, b"PK docx bytes", filename="resume.docx")
+
+    assert response.status_code == 400
+    assert client.get(UPLOADS_URL, headers=alice.headers).json()["resume"]["uploaded"] is False
+
+
+def test_an_empty_upload_is_rejected(client, users, ingested):
+    alice, _ = users
+
+    response = _upload_canonical(client, alice, b"", filename="empty.pdf")
+
+    assert response.status_code == 400
+
+
+def test_the_canonical_route_needs_authentication(client, users, ingested):
+    response = client.post(
+        f"{UPLOADS_URL}/resume", files=[("file", ("r.pdf", b"%PDF x", "application/pdf"))]
+    )
+
+    assert response.status_code == 401
+
+
 # ── Where the bytes land ──
 
 

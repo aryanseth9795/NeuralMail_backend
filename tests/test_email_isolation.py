@@ -654,7 +654,10 @@ def db(monkeypatch):
 
 
 @pytest.fixture
-def client(db):
+def client(db, bypass_onboarding_gate):
+    # `bypass_onboarding_gate` (tests/conftest.py): every route driven from
+    # this file sits behind the onboarding gate, and this file is about what
+    # happens past it. The gate's own behaviour is tests/test_onboarding.py.
     return TestClient(main.app)  # no `with`: lifespan (Mongo) never runs
 
 

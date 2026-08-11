@@ -353,6 +353,137 @@ async def get_dashboard_stats(*, user_id: str) -> dict:
     }
 
 
+# Statuses that mean the other side actually came back to you. A rejection is
+# a response — it is the outcome nobody wants, but it is not silence, and
+# folding it into "no reply" would make the response rate measure something
+# nobody asked about. `ghosted` is explicitly the absence of one, and `failed`
+# never left the building.
+RESPONDED_STATUSES = ("interview", "offer", "rejected")
+
+# The funnel, in order. Each stage counts applications that reached *at least*
+# that stage, which is what makes the bars monotonically non-increasing: an
+# offer implies an interview happened even if the row never sat at "interview"
+# long enough to be observed there.
+_FUNNEL_IMPLIED_BY = {
+    "applied": ("applied", "interview", "offer", "rejected", "ghosted"),
+    "interview": ("interview", "offer"),
+    "offer": ("offer",),
+}
+
+
+async def get_application_analytics(*, user_id: str, days: int = 90) -> dict:
+    """Dashboard analytics over the caller's applications for a time window.
+
+    Every pipeline here opens with `$match` on `user_id`, for the same reason
+    spelled out in get_dashboard_stats: a `$match` placed after a `$group`
+    aggregates across every tenant and then filters totals that have already
+    been computed from other people's rows.
+
+    `days <= 0` means "all time" — the window filter is dropped rather than
+    inverted.
+
+    Deliberately absent: any time-to-response metric. It would need a timestamp
+    for the status *transition*, and the schema has no such field —
+    `updated_at` (see update_application_status) is rewritten by any edit at
+    all, including a correction typed months later, so a median computed from
+    it would look precise and mean nothing.
+    """
+    db = get_db()
+    now = datetime.now(timezone.utc)
+
+    match: dict = {"user_id": user_id}
+    window_start: Optional[datetime] = None
+    if days > 0:
+        window_start = (now - timedelta(days=days - 1)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        match["applied_at"] = {"$gte": window_start}
+
+    # ── Daily series ──
+    series_pipeline = [
+        {"$match": match},
+        {
+            "$group": {
+                "_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$applied_at"}},
+                "applied": {"$sum": 1},
+                "responded": {
+                    "$sum": {"$cond": [{"$in": ["$status", list(RESPONDED_STATUSES)]}, 1, 0]}
+                },
+            }
+        },
+        {"$sort": {"_id": 1}},
+    ]
+    by_day: dict = {}
+    async for doc in db.applications.aggregate(series_pipeline):
+        by_day[doc["_id"]] = {"applied": doc["applied"], "responded": doc["responded"]}
+
+    # Zero-filled, so a quiet week renders as a flat line rather than as a
+    # chart that silently closes the gap and implies activity that never
+    # happened. Only possible for a bounded window; "all time" hands back just
+    # the days that have data.
+    series = []
+    if window_start is not None:
+        for offset in range(days):
+            day = window_start + timedelta(days=offset)
+            key = day.strftime("%Y-%m-%d")
+            point = by_day.get(key, {"applied": 0, "responded": 0})
+            series.append({"date": key, **point})
+    else:
+        series = [{"date": key, **value} for key, value in sorted(by_day.items())]
+
+    # ── Status counts, and the funnel derived from them ──
+    status_pipeline = [
+        {"$match": match},
+        {"$group": {"_id": "$status", "count": {"$sum": 1}}},
+        {"$sort": {"count": -1}},
+    ]
+    by_status: dict = {}
+    async for doc in db.applications.aggregate(status_pipeline):
+        by_status[doc["_id"] or "unknown"] = doc["count"]
+
+    funnel = [
+        {"stage": stage, "count": sum(by_status.get(s, 0) for s in implied)}
+        for stage, implied in _FUNNEL_IMPLIED_BY.items()
+    ]
+
+    reached = sum(by_status.get(s, 0) for s in _FUNNEL_IMPLIED_BY["applied"])
+    responded = sum(by_status.get(s, 0) for s in RESPONDED_STATUSES)
+    # Denominator excludes `failed`: an email that never sent cannot be
+    # ignored by a recruiter, and counting it as an unanswered application
+    # punishes the user for their own SMTP outage.
+    response_rate = round(responded / reached, 4) if reached else 0.0
+
+    # ── Top companies ──
+    company_pipeline = [
+        {"$match": match},
+        {"$group": {"_id": "$company_name", "count": {"$sum": 1}}},
+        {"$sort": {"count": -1, "_id": 1}},
+        {"$limit": 8},
+    ]
+    top_companies = [
+        {"company": doc["_id"] or "Unknown", "count": doc["count"]}
+        async for doc in db.applications.aggregate(company_pipeline)
+    ]
+
+    # ── Form fills over the same window ──
+    form_match: dict = {"user_id": user_id}
+    if window_start is not None:
+        form_match["created_at"] = {"$gte": window_start}
+    forms = await db.form_sessions.count_documents(form_match)
+
+    return {
+        "days": days,
+        "series": series,
+        "by_status": by_status,
+        "funnel": funnel,
+        "total": reached,
+        "responded": responded,
+        "response_rate": response_rate,
+        "top_companies": top_companies,
+        "forms": forms,
+    }
+
+
 # ── NeuralAgent: Form sessions ──
 #
 # `get_form_session`, `update_form_session`, `delete_form_session`,

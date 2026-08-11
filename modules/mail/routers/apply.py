@@ -20,6 +20,7 @@ from fastapi import APIRouter, Depends, UploadFile, File, Form, HTTPException, s
 
 from modules.auth import keys_service
 from modules.auth.deps import get_current_user, get_gemini_api_key
+from modules.auth.onboarding import require_onboarded
 from modules.mail.services import llm as llm_service
 from shared import storage, vectorstore
 # Imported as a module, not `from ... import send_email`: the whole point of
@@ -126,7 +127,11 @@ async def _process_uploaded_files(files: List[UploadFile]) -> List[str]:
     return all_images
 
 
-@router.post("/apply/unified", response_model=BatchDraftResponse)
+@router.post(
+    "/apply/unified",
+    response_model=BatchDraftResponse,
+    dependencies=[Depends(require_onboarded)],
+)
 async def apply_unified(
     text: Optional[str] = Form(None),
     files: Optional[List[UploadFile]] = File(None),
@@ -217,7 +222,11 @@ async def apply_unified(
     return BatchDraftResponse(batch_id=batch_id, total_jobs_found=len(drafts), drafts=drafts)
 
 
-@router.post("/apply/regenerate", response_model=BatchDraftResponse)
+@router.post(
+    "/apply/regenerate",
+    response_model=BatchDraftResponse,
+    dependencies=[Depends(require_onboarded)],
+)
 async def apply_regenerate(
     request: BatchRegenerateRequest, current_user: dict = Depends(get_current_user)
 ):
@@ -276,7 +285,11 @@ async def apply_regenerate(
     return BatchDraftResponse(batch_id=request.batch_id, total_jobs_found=len(final_drafts), drafts=final_drafts)
 
 
-@router.post("/apply/confirm", response_model=ConfirmResponse)
+@router.post(
+    "/apply/confirm",
+    response_model=ConfirmResponse,
+    dependencies=[Depends(require_onboarded)],
+)
 async def apply_confirm(request: ConfirmRequest, current_user: dict = Depends(get_current_user)):
     """Phase 2: Send approved emails → log applications."""
     user_id = str(current_user["_id"])

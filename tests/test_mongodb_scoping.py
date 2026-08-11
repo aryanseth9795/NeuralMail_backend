@@ -100,6 +100,7 @@ CALL_TABLE: dict[str, dict] = {
     "update_application_status": {"app_id": APP_ID, "status": "rejected"},
     "delete_application": {"app_id": APP_ID},
     "get_dashboard_stats": {},
+    "get_application_analytics": {},
     "get_applications_by_date_range": {"start_date": RANGE_START, "end_date": RANGE_END},
     # reapplications
     "save_reapplication": {"record": {"company_name": "Acme", "status": "sent"}},

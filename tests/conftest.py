@@ -136,6 +136,38 @@ def _snapshot(path: Path) -> dict:
     return entries
 
 
+@pytest.fixture
+def bypass_onboarding_gate():
+    """Neutralise `require_onboarded` for a test about what happens *past* the
+    front door.
+
+    Opt-in, never autouse. The onboarding gate (`modules/auth/onboarding.py`)
+    is a precondition on every route that drafts, sends, fills or scrapes, so
+    without this every test in the isolation and identity suites would stop at
+    a 403 and never reach the behaviour it was written to protect —
+    cross-tenant batch access, per-user Resend credentials, the
+    identity-not-configured refusal.
+
+    Overriding is deliberately preferred over handing those fixtures
+    fully-onboarded users. Several of them exist precisely to check what
+    happens when a credential is *missing* or unreadable
+    (test_email_isolation's 400 and 409 cases); making their users complete
+    enough to pass the gate would delete the condition under test. The gate's
+    own behaviour — who is refused, which routes are gated, and which must
+    never be — is owned by tests/test_onboarding.py, which does not use this
+    fixture.
+
+    `require_onboarded` is attached via `dependencies=[...]`, so its return
+    value is discarded and the override needs no body.
+    """
+    import main
+    from modules.auth import onboarding
+
+    main.app.dependency_overrides[onboarding.require_onboarded] = lambda: None
+    yield
+    main.app.dependency_overrides.pop(onboarding.require_onboarded, None)
+
+
 @pytest.fixture(autouse=True)
 def real_data_directories_stay_untouched():
     before = {path: _snapshot(path) for path in _PROTECTED_DIRECTORIES}

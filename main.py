@@ -42,7 +42,7 @@ from modules.job_scraping.routers import scrape as job_scrape
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup and shutdown lifecycle handler."""
-    print("Neural AI Modular Monorepo starting up...")
+    print("JObber AI Modular Monorepo starting up...")
     await auth_store.ensure_indexes()
     # Compound (user_id, ...) indexes for the now user-scoped applications
     # queries. Like auth_store.ensure_indexes(), this never raises and is
@@ -54,7 +54,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="Neural AI",
+    title="JObber AI",
     description="Unified API for Mail Automation, Form Filling, and Job Scraping",
     version="3.0.0",
     lifespan=lifespan,

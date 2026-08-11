@@ -387,11 +387,15 @@ async def test_a_graph_run_without_a_user_fails_loudly(monkeypatch, node):
         await getattr(nodes, node)(state)
 
 
-def test_apply_unified_pins_the_caller_into_the_graph_state(monkeypatch):
+def test_apply_unified_pins_the_caller_into_the_graph_state(monkeypatch, bypass_onboarding_gate):
     """The single place `DraftState["user_id"]` is populated, driven through
     the real route so the population site itself is pinned and not just the
     nodes that read it. Everything below the route is real except the graph,
     which is replaced by a recorder — a real run would reach Gemini.
+
+    `bypass_onboarding_gate` (tests/conftest.py): /apply/unified sits behind
+    the onboarding gate, which this test's user does not satisfy and which is
+    not what this test is about. See tests/test_onboarding.py for the gate.
     """
     import asyncio
 

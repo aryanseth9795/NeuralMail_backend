@@ -22,6 +22,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from modules.auth.deps import get_current_user
+from modules.auth.onboarding import require_onboarded
 from modules.job_scraping.models.schemas import ScrapeRequest, ScrapeResponse
 from modules.job_scraping.services.scraper import scrape_for_roles
 from shared import mongodb
@@ -29,7 +30,11 @@ from shared import mongodb
 router = APIRouter(tags=["Job Scraping"])
 
 
-@router.post("/scrape", response_model=ScrapeResponse)
+@router.post(
+    "/scrape",
+    response_model=ScrapeResponse,
+    dependencies=[Depends(require_onboarded)],
+)
 async def trigger_scrape(
     req: ScrapeRequest, current_user: dict = Depends(get_current_user)
 ):

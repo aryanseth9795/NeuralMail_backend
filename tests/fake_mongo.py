@@ -22,7 +22,11 @@ It does two jobs, and deliberately does them in one object:
 
 Query support is exactly the subset shared/mongodb.py and modules/auth/store.py
 use: equality, `$gte` / `$lte` / `$regex` / `$options` / `$exists`, `$or`,
-`sort`/`skip`/`limit`, and `$match` / `$group` / `$sort` aggregate stages.
+`sort`/`skip`/`limit`, and `$match` / `$group` / `$sort` / `$limit` aggregate
+stages. Inside `$group`, `_id` may be a field reference or a `$dateToString`,
+and an accumulator may be `{"$sum": 1}` or `{"$sum": <expression>}` over the
+small expression language in `_eval_expression` (`$cond`, `$in`, field refs) —
+that is what `get_application_analytics`'s daily-series pipeline needs.
 Anything else raises `UnsupportedQuery` rather than being ignored — a fake
 that silently skips an operator it doesn't understand is a fake that turns
 scoping tests green for the wrong reason.
@@ -292,6 +296,10 @@ class FakeCollection:
             elif op == "$sort":
                 for name, direction in reversed(list(spec.items())):
                     docs.sort(key=_sort_key(name), reverse=direction < 0)
+            elif op == "$limit":
+                if not isinstance(spec, int) or spec < 0:
+                    raise UnsupportedQuery(f"$limit {spec!r} must be a non-negative int")
+                docs = docs[:spec]
             else:
                 raise UnsupportedQuery(f"aggregate stage {op!r} is not implemented by the fake")
         return _AsyncIterator(docs)
@@ -328,23 +336,79 @@ def _apply_set(doc: dict, changes: dict) -> bool:
     return modified
 
 
+# Mongo's $dateToString format tokens, restricted to the ones actually used.
+# They happen to be spelled identically in strftime, which is exactly why the
+# set is allow-listed rather than passed through: a token that means something
+# different in the two dialects (%j, %U, ...) would silently produce a
+# plausible wrong string instead of an error.
+_SUPPORTED_DATE_TOKENS = ("%Y", "%m", "%d")
+
+
+def _eval_expression(doc: dict, expr: Any) -> Any:
+    """Evaluate one aggregation *expression* against a document.
+
+    Distinct from `_match`, which evaluates a query *filter*: `$in` means
+    "field is one of these" in a filter and "this value is in that array" in an
+    expression, and the two contexts do not share an implementation in
+    MongoDB either.
+
+    Supports field references (`"$status"`), literals, `$dateToString`,
+    `$cond`, and `$in` — the subset `get_application_analytics` uses. Anything
+    else raises, per this module's contract.
+    """
+    if isinstance(expr, str) and expr.startswith("$"):
+        return doc.get(expr[1:])
+    if not isinstance(expr, dict):
+        return expr
+    if len(expr) != 1:
+        raise UnsupportedQuery(f"expression {expr!r} must have exactly one operator")
+    (op, spec), = expr.items()
+
+    if op == "$dateToString":
+        value = _eval_expression(doc, spec["date"])
+        if not isinstance(value, datetime):
+            raise UnsupportedQuery(f"$dateToString got {value!r}, which is not a datetime")
+        fmt = spec["format"]
+        leftover = fmt
+        for token in _SUPPORTED_DATE_TOKENS:
+            leftover = leftover.replace(token, "")
+        if "%" in leftover:
+            raise UnsupportedQuery(f"$dateToString format {fmt!r} uses an unsupported token")
+        return value.strftime(fmt)
+
+    if op == "$cond":
+        if not (isinstance(spec, list) and len(spec) == 3):
+            raise UnsupportedQuery("$cond is only implemented in its 3-element array form")
+        condition, when_true, when_false = spec
+        chosen = when_true if _eval_expression(doc, condition) else when_false
+        return _eval_expression(doc, chosen)
+
+    if op == "$in":
+        if not (isinstance(spec, list) and len(spec) == 2):
+            raise UnsupportedQuery("$in as an expression takes exactly [value, array]")
+        needle, haystack = spec
+        return _eval_expression(doc, needle) in _eval_expression(doc, haystack)
+
+    raise UnsupportedQuery(f"expression operator {op!r} is not implemented by the fake")
+
+
 def _group(docs: list[dict], spec: dict) -> list[dict]:
     key_expression = spec.get("_id")
-    if not (isinstance(key_expression, str) and key_expression.startswith("$")):
-        raise UnsupportedQuery(f"$group _id {key_expression!r} is not implemented by the fake")
-    key_field = key_expression[1:]
     buckets: dict = {}
     for doc in docs:
-        key = doc.get(key_field)
+        key = _eval_expression(doc, key_expression)
         bucket = buckets.setdefault(key, {"_id": key})
         for output, accumulator in spec.items():
             if output == "_id":
                 continue
-            if accumulator != {"$sum": 1}:
+            if not (isinstance(accumulator, dict) and set(accumulator) == {"$sum"}):
                 raise UnsupportedQuery(
                     f"$group accumulator {accumulator!r} is not implemented by the fake"
                 )
-            bucket[output] = bucket.get(output, 0) + 1
+            addend = _eval_expression(doc, accumulator["$sum"])
+            if not isinstance(addend, (int, float)):
+                raise UnsupportedQuery(f"$sum got {addend!r}, which is not a number")
+            bucket[output] = bucket.get(output, 0) + addend
     return list(buckets.values())
 
 

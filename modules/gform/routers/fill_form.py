@@ -25,6 +25,7 @@ from typing import List, Optional
 
 from shared import vectorstore, mongodb
 from modules.auth.deps import get_current_user, get_gemini_api_key
+from modules.auth.onboarding import require_onboarded
 from modules.gform.utils import agent_parser
 
 router = APIRouter(tags=["Forms"])
@@ -56,7 +57,11 @@ class FillFormResponse(BaseModel):
 
 # ── Endpoints ──
 
-@router.post("/fill-form", response_model=FillFormResponse)
+@router.post(
+    "/fill-form",
+    response_model=FillFormResponse,
+    dependencies=[Depends(require_onboarded)],
+)
 async def fill_form(
     payload: FillFormRequest, current_user: dict = Depends(get_current_user)
 ):

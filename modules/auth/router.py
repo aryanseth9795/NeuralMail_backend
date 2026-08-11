@@ -10,7 +10,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
-from modules.auth import keys_service, service, store
+from modules.auth import keys_service, onboarding, service, store
 from modules.auth.deps import get_current_user
 from modules.auth.models import (
     PLAIN_SETTINGS_FIELDS,
@@ -22,7 +22,7 @@ from modules.auth.models import (
     UpdateKeysRequest,
     UserPublic,
 )
-from shared import crypto
+from shared import crypto, vectorstore
 
 router = APIRouter(tags=["Auth"])
 
@@ -111,6 +111,30 @@ async def refresh(request: RefreshRequest):
 @router.get("/me", response_model=UserPublic)
 async def me(current_user: dict = Depends(get_current_user)):
     return _to_public(current_user)
+
+
+@router.get("/me/onboarding")
+async def get_onboarding(current_user: dict = Depends(get_current_user)):
+    """The caller's four-step setup state, for the onboarding wizard.
+
+    Deliberately *not* behind `require_onboarded` — this is the endpoint an
+    un-onboarded user calls to find out what they still owe.
+
+    `profile_chunks` is display-only and is the one thing here the gate itself
+    does not check (see modules/auth/onboarding.py on why the chunk count is
+    too expensive for a per-request dependency). A vector-store failure must
+    not take this endpoint down: the wizard would then be unable to tell the
+    user what to fix, which is the one job it has. Reported as 0 instead.
+    """
+    state = onboarding.compute_onboarding_state(current_user)
+    try:
+        profile = await asyncio.to_thread(
+            vectorstore.get_profile_status, user_id=str(current_user["_id"])
+        )
+        chunks = profile.get("chunks", 0)
+    except Exception:
+        chunks = 0
+    return {**state, "profile_chunks": chunks}
 
 
 # ── Per-user provider keys (Task 1.2) ──
