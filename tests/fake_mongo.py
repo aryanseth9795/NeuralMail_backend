@@ -182,8 +182,20 @@ class _Cursor:
         self._skip = 0
         self._limit: Optional[int] = None
 
-    def sort(self, key: str, direction: int = 1):
-        self._docs.sort(key=_sort_key(key), reverse=direction < 0)
+    def sort(self, key, direction: int = 1):
+        """Motor accepts either `sort("field", -1)` or `sort([(f, d), …])`.
+
+        The list form is applied least-significant key first, which is how a
+        stable sort composes into a multi-key ordering — reversing that would
+        make the tie-breaker the primary sort and hide exactly the paging bug
+        the tie-breaker exists to prevent.
+        """
+        if isinstance(key, str):
+            self._docs.sort(key=_sort_key(key), reverse=direction < 0)
+            return self
+
+        for field, field_direction in reversed(list(key)):
+            self._docs.sort(key=_sort_key(field), reverse=field_direction < 0)
         return self
 
     def skip(self, n: int):

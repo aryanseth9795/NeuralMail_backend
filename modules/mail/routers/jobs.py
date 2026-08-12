@@ -50,14 +50,25 @@ async def list_jobs(
     status: Optional[str] = None,
     company: Optional[str] = None,
     search: Optional[str] = None,
+    sort_by: str = Query("applied_at"),
+    sort_dir: int = Query(-1, ge=-1, le=1),
     current_user: dict = Depends(get_current_user),
 ):
+    """A page of the caller's applications.
+
+    `sort_by` is checked against `mongodb.SORTABLE_FIELDS` rather than passed
+    through — see the note there. An unknown column falls back to the default
+    ordering instead of erroring: the table is a read, and a 422 over a stale
+    bookmarked query string helps nobody.
+    """
     return await mongodb.get_applications(
         skip=skip,
         limit=limit,
         status=status,
         company=company,
         search=search,
+        sort_by=sort_by,
+        sort_dir=sort_dir,
         user_id=str(current_user["_id"]),
     )
 

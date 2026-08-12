@@ -219,12 +219,23 @@ async def save_application(record: dict, *, user_id: str) -> str:
     return str(result.inserted_id)
 
 
+# Columns the dashboard table can sort by.
+#
+# A whitelist rather than passing the caller's string to Mongo: `sort` takes a
+# field path, so an unchecked value lets a caller order by any field in the
+# document — including ones the API deliberately does not return. Ordering by a
+# hidden field leaks it a page at a time, which is a slow read but a read.
+SORTABLE_FIELDS = ("applied_at", "company_name", "role", "status")
+
+
 async def get_applications(
     skip: int = 0,
     limit: int = 20,
     status: Optional[str] = None,
     company: Optional[str] = None,
     search: Optional[str] = None,
+    sort_by: str = "applied_at",
+    sort_dir: int = -1,
     *,
     user_id: str,
 ) -> dict:
@@ -245,7 +256,18 @@ async def get_applications(
         ]
 
     total = await db.applications.count_documents(query)
-    cursor = db.applications.find(query).sort("applied_at", -1).skip(skip).limit(limit)
+
+    field = sort_by if sort_by in SORTABLE_FIELDS else "applied_at"
+    direction = -1 if sort_dir < 0 else 1
+    # Tie-broken by applied_at so paging is stable. Sorting by status alone
+    # leaves every "applied" row in an order Mongo is free to change between
+    # calls, which shows up as a row appearing on both page 1 and page 2 while
+    # another never appears at all.
+    order = [(field, direction)]
+    if field != "applied_at":
+        order.append(("applied_at", -1))
+
+    cursor = db.applications.find(query).sort(order).skip(skip).limit(limit)
 
     applications = []
     async for doc in cursor:
@@ -360,12 +382,22 @@ async def get_dashboard_stats(*, user_id: str) -> dict:
 # never left the building.
 RESPONDED_STATUSES = ("interview", "offer", "rejected")
 
+# Applications that actually went out. `failed` is the one status that means
+# the email never left, so it is not an application in any sense the dashboard
+# cares about — it is a delivery problem, reported under its own status.
+#
+# Everything that counts applications uses this: the total, the response-rate
+# denominator, the funnel's entry stage, and the daily series. They are shown
+# next to each other, so a row counted by one and not another is a dashboard
+# whose own numbers disagree.
+SENT_STATUSES = ("applied", "interview", "offer", "rejected", "ghosted")
+
 # The funnel, in order. Each stage counts applications that reached *at least*
 # that stage, which is what makes the bars monotonically non-increasing: an
 # offer implies an interview happened even if the row never sat at "interview"
 # long enough to be observed there.
 _FUNNEL_IMPLIED_BY = {
-    "applied": ("applied", "interview", "offer", "rejected", "ghosted"),
+    "applied": SENT_STATUSES,
     "interview": ("interview", "offer"),
     "offer": ("offer",),
 }
@@ -405,7 +437,12 @@ async def get_application_analytics(*, user_id: str, days: int = 90) -> dict:
         {
             "$group": {
                 "_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$applied_at"}},
-                "applied": {"$sum": 1},
+                # Not `$sum: 1`. A failed send is a row, but it is not an
+                # application that went out, and counting it here would make
+                # the chart total more than the figure printed beside it.
+                "applied": {
+                    "$sum": {"$cond": [{"$in": ["$status", list(SENT_STATUSES)]}, 1, 0]}
+                },
                 "responded": {
                     "$sum": {"$cond": [{"$in": ["$status", list(RESPONDED_STATUSES)]}, 1, 0]}
                 },

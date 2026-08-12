@@ -179,3 +179,42 @@ async def test_form_sessions_are_counted_over_the_same_window(monkeypatch):
 
     assert week["forms"] == 1
     assert quarter["forms"] == 2, "the older session is inside the wider window"
+
+
+async def test_the_series_counts_the_same_applications_as_the_total(monkeypatch):
+    """The KPI tile prints `total` and the chart beside it plots `series`.
+
+    A failed send is a row in the collection but not an application that went
+    out, so counting it in one and not the other gives a dashboard whose own
+    two numbers disagree — the reader adds up the chart, gets a different
+    figure from the tile six inches away, and stops trusting both.
+    """
+    db = install_fake_db(monkeypatch)
+    db.applications.documents.extend([
+        _application(status="applied", days_ago=1),
+        _application(status="interview", days_ago=2),
+        _application(status="rejected", days_ago=3),
+        _application(status="ghosted", days_ago=4),
+        _application(status="failed", days_ago=5),
+        _application(status="failed", days_ago=6),
+    ])
+
+    result = await mongodb.get_application_analytics(user_id=USER_ID, days=30)
+
+    assert sum(point["applied"] for point in result["series"]) == result["total"]
+    assert result["total"] == 4, "the two failed sends must not be counted as applications"
+
+
+async def test_a_failed_send_is_still_visible_under_its_own_status(monkeypatch):
+    """Excluding failures from the application count must not hide them —
+    a broken SMTP key is something the user needs to see, just not as an
+    application that a recruiter ignored."""
+    db = install_fake_db(monkeypatch)
+    db.applications.documents.extend([
+        _application(status="applied", days_ago=1),
+        _application(status="failed", days_ago=2),
+    ])
+
+    result = await mongodb.get_application_analytics(user_id=USER_ID, days=30)
+
+    assert result["by_status"]["failed"] == 1
