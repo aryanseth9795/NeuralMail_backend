@@ -29,7 +29,11 @@ from fastapi.testclient import TestClient
 
 import main
 from modules.auth import keys_service, service, store
-from modules.auth.models import PLAIN_SETTINGS_FIELDS, UserSettings
+from modules.auth.models import (
+    PLAIN_SETTINGS_FIELDS,
+    WRITING_NOTES_MAX_WORDS,
+    UserSettings,
+)
 from shared import crypto
 
 ME_KEYS_URL = "/api/auth/me/keys"
@@ -597,11 +601,32 @@ def test_every_plain_settings_field_actually_round_trips(client, fake_store):
 
 def test_writing_notes_longer_than_the_cap_is_a_422(client, fake_store):
     """Injected verbatim into an LLM prompt on every draft, so it is bounded.
-    Rejected at the schema boundary rather than truncated silently."""
-    r = client.put(ME_KEYS_URL, json={"writing_notes": "x" * 2001}, headers=_auth_header())
+    Rejected at the schema boundary rather than truncated silently.
+
+    The cap counts words, not characters — see WRITING_NOTES_MAX_WORDS. The
+    counting rule itself is covered by tests/test_writing_notes.py; what this
+    one pins is that the rejection happens over HTTP and that nothing is
+    written on the way out.
+    """
+    over = " ".join(["word"] * (WRITING_NOTES_MAX_WORDS + 1))
+
+    r = client.put(ME_KEYS_URL, json={"writing_notes": over}, headers=_auth_header())
 
     assert r.status_code == 422
     assert fake_store._users[USER_ID]["settings"]["writing_notes"] is None
+
+
+def test_writing_notes_are_no_longer_capped_by_character_count(client, fake_store):
+    """The previous rule was `max_length=2000`. A long single-paragraph note is
+    now well within the cap at 1,000 words, and this is the case that used to
+    be rejected."""
+    long_note = " ".join(["word"] * 1000)
+    assert len(long_note) > 2000
+
+    r = client.put(ME_KEYS_URL, json={"writing_notes": long_note}, headers=_auth_header())
+
+    assert r.status_code == 200, r.text
+    assert fake_store._users[USER_ID]["settings"]["writing_notes"] == long_note
 
 
 def test_get_keys_returns_masked_values_and_never_plaintext(client, fake_store):

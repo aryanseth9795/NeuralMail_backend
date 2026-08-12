@@ -6,10 +6,34 @@ No DB or FastAPI imports here beyond Pydantic itself — kept alongside
 service.py's purity rule so schemas can be unit tested without a DB.
 """
 
+import re
 from datetime import datetime
 from typing import Literal, Optional
 
 from pydantic import BaseModel, EmailStr, Field, field_validator
+
+# ── Writing notes: the word cap ──
+#
+# This field is injected verbatim into the prompt for every draft, so its
+# ceiling is a per-generation token cost, not just a database concern. At
+# 10,000 words that is roughly 13,000 tokens added to every single draft the
+# user asks for — deliberate, and worth knowing before it is raised again.
+#
+# Counted in *words* rather than characters, so the two ends have to agree on
+# what a word is. The definition is "a run of non-whitespace", which is the
+# one rule that means the same thing in Python's `re` and in JavaScript's
+# RegExp without either side special-casing anything. The frontend mirrors it
+# in lib/writingNotes.ts, and the same fixtures are pinned in both test
+# suites — but this side is authoritative: the browser check exists to give a
+# fast answer, not to be the gate.
+WRITING_NOTES_MAX_WORDS = 10_000
+
+_WORD = re.compile(r"\S+")
+
+
+def count_words(text: str) -> int:
+    """Words in a piece of free text, where a word is a run of non-whitespace."""
+    return len(_WORD.findall(text))
 
 # Tri-state machine-readable signal for one provider key field.
 #   "unset"      - never configured; nothing stored.
@@ -160,9 +184,11 @@ class UpdateKeysRequest(BaseModel):
     contact_email: Optional[EmailStr] = None
     # Capped, unlike the fields above, because this one is injected verbatim
     # into an LLM prompt: an unbounded free-text field there is unbounded
-    # tokens on every draft the user generates. 2000 characters is far more
-    # than the emphasis rules it exists for and far less than a pasted CV.
-    writing_notes: Optional[str] = Field(default=None, max_length=2000)
+    # tokens on every draft the user generates. The cap is a word count rather
+    # than a character count — see WRITING_NOTES_MAX_WORDS — and is enforced by
+    # _limit_writing_notes below rather than by `max_length`, which can only
+    # count characters.
+    writing_notes: Optional[str] = None
 
     @field_validator(
         "full_name",
@@ -189,6 +215,31 @@ class UpdateKeysRequest(BaseModel):
         than signing a letter with an empty name.
         """
         return v.strip() if v is not None else v
+
+    @field_validator("writing_notes")
+    @classmethod
+    def _limit_writing_notes(cls, v: Optional[str]) -> Optional[str]:
+        """Reject notes over the word cap.
+
+        Runs after `_strip_identity_text` (validators fire in definition
+        order), so the surrounding whitespace a paste brings with it is gone
+        before anything is counted.
+
+        Rejected rather than truncated. Truncation would silently cut someone's
+        instructions mid-sentence and then feed the fragment to the model on
+        every draft, which is a worse outcome than being told the text is too
+        long — the user cannot see the prompt, so they would never find out.
+        """
+        if v is None:
+            return v
+
+        words = count_words(v)
+        if words > WRITING_NOTES_MAX_WORDS:
+            raise ValueError(
+                f"writing notes must be {WRITING_NOTES_MAX_WORDS:,} words or fewer "
+                f"(received {words:,})"
+            )
+        return v
 
     @field_validator("gemini_api_key", "resend_api_key")
     @classmethod
