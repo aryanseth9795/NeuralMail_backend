@@ -10,9 +10,10 @@ another user's generated answers even though the Mongo session it got stamped
 into was correctly scoped. Task 1.5d closed that: the call now names the
 caller and reads that caller's own ChromaDB collection.
 
-Auth here also breaks `frontend/neural-mailer-extension/`, which calls
-POST /fill-form with no Authorization header — a separate repo, updated on
-its own schedule, not fixed by this change.
+Auth here broke `frontend/jobber-extension/`, which called POST /fill-form
+with no Authorization header. That extension is tracked in the *frontend*
+repo, not a separate one, and now signs in and sends a bearer token of its
+own — see Agent/plan/jobber-extension-revamp-spec.md.
 """
 
 import asyncio
@@ -140,6 +141,68 @@ async def fill_form(
         answers=answers,
         metadata={"company": company, "role": role}
     )
+
+
+class RegenerateRequest(BaseModel):
+    question: Question
+    company: Optional[str] = None
+    role: Optional[str] = None
+
+
+class RegenerateResponse(BaseModel):
+    index: int
+    answer: str
+
+
+@router.post(
+    "/regenerate-answer",
+    response_model=RegenerateResponse,
+    dependencies=[Depends(require_onboarded)],
+)
+async def regenerate_answer(
+    payload: RegenerateRequest, current_user: dict = Depends(get_current_user)
+):
+    """Re-answer a single question during review.
+
+    Deliberately does not write a `form_sessions` record: regeneration is a
+    mid-review refinement, not a completed fill. The session is persisted by
+    `fill_form` when the user confirms.
+
+    Reuses `generate_batch_field_answers` with a one-element list rather than
+    introducing a second prompt — the batch prompt already handles a single
+    question, and a parallel prompt would be a second thing to keep in sync.
+    """
+    user_id = str(current_user["_id"])
+    api_key = get_gemini_api_key()
+
+    company = payload.company or "Unknown"
+    role = payload.role or "Unknown"
+
+    context_query = f"Experience and skills for role {role} at {company}"
+    chunks = await asyncio.to_thread(
+        vectorstore.query_profile, context_query, k=8, user_id=user_id
+    )
+    context = "\n\n---\n\n".join(chunks) if chunks else "No specific profile context."
+
+    batch_results = await agent_parser.generate_batch_field_answers(
+        api_key,
+        company=company,
+        role=role,
+        questions=[payload.question],
+        profile_context=context,
+        user_instructions="",
+    )
+
+    answer_text = ""
+    for item in batch_results:
+        if isinstance(item, dict) and item.get("index") == payload.question.index:
+            answer_text = item.get("answer", "")
+            break
+
+    if isinstance(answer_text, list):
+        answer_text = ",".join(answer_text)
+
+    return RegenerateResponse(index=payload.question.index, answer=str(answer_text))
 
 
 @router.get("/fill-form/history")
