@@ -20,7 +20,7 @@ import asyncio
 import uuid
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from typing import List, Optional
 
@@ -56,6 +56,19 @@ class FillFormResponse(BaseModel):
     metadata: dict = Field(default_factory=dict)
 
 
+# ── Helpers ──
+
+async def _profile_context(user_id: str, company: str, role: str) -> str:
+    """The caller's own profile chunks, joined for prompt context."""
+    chunks = await asyncio.to_thread(
+        vectorstore.query_profile,
+        f"Experience and skills for role {role} at {company}",
+        k=8,
+        user_id=user_id,
+    )
+    return "\n\n---\n\n".join(chunks) if chunks else "No specific profile context."
+
+
 # ── Endpoints ──
 
 @router.post(
@@ -89,11 +102,7 @@ async def fill_form(
     role = metadata.get("role", "Unknown")
 
     # Fetch profile context from ChromaDB
-    context_query = f"Experience and skills for role {role} at {company}"
-    chunks = await asyncio.to_thread(
-        vectorstore.query_profile, context_query, k=8, user_id=user_id
-    )
-    context = "\n\n---\n\n".join(chunks) if chunks else "No specific profile context."
+    context = await _profile_context(user_id, company, role)
 
     # Call the batch API
     batch_results = await agent_parser.generate_batch_field_answers(
@@ -178,11 +187,7 @@ async def regenerate_answer(
     company = payload.company or "Unknown"
     role = payload.role or "Unknown"
 
-    context_query = f"Experience and skills for role {role} at {company}"
-    chunks = await asyncio.to_thread(
-        vectorstore.query_profile, context_query, k=8, user_id=user_id
-    )
-    context = "\n\n---\n\n".join(chunks) if chunks else "No specific profile context."
+    context = await _profile_context(user_id, company, role)
 
     batch_results = await agent_parser.generate_batch_field_answers(
         api_key,
@@ -198,6 +203,12 @@ async def regenerate_answer(
         if isinstance(item, dict) and item.get("index") == payload.question.index:
             answer_text = item.get("answer", "")
             break
+    else:
+        # No matching item found in batch_results
+        raise HTTPException(
+            status_code=502,
+            detail="The model didn't return an answer for that question. Try again."
+        )
 
     if isinstance(answer_text, list):
         answer_text = ",".join(answer_text)
