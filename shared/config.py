@@ -9,8 +9,8 @@ class SharedSettings(BaseSettings):
 
     # Google Gemini
     gemini_api_key: str = ""
-    gemini_vision_model: str = "gemini-2.0-flash-lite"
-    gemini_text_model: str = "gemini-2.0-flash-lite"
+    gemini_vision_model: str = "gemini-3.5-flash-lite"
+    gemini_text_model: str = "gemini-3.5-flash-lite"
     gemini_embedding_model: str = "models/gemini-embedding-001"
 
     # MongoDB

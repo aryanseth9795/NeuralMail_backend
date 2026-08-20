@@ -54,7 +54,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="JObber AI",
+    title="Jobber AI",
     description="Unified API for Mail Automation, Form Filling, and Job Scraping",
     version="3.0.0",
     lifespan=lifespan,
