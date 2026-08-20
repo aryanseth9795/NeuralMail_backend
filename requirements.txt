@@ -53,13 +53,45 @@ PyMuPDF==1.25.1
 python-docx==1.1.2
 Pillow==11.1.0
 
-# Web Automation & Parsing
-playwright>=1.42.0
-playwright-stealth
-beautifulsoup4
+# Web Parsing
+#
+# playwright and playwright-stealth used to sit here. Both were removed: no
+# module under modules/ or shared/ ever imported either one, nothing else in
+# the tree depends on them, and they cost ~1GB of browser download in a
+# container image. Scraping runs through python-jobspy (requests/tls-client
+# under the hood), not a headless browser. Re-add them if a scraper ever
+# genuinely needs to drive one.
+# Pinned exactly: also one of python-jobspy's dependencies (see below).
+beautifulsoup4==4.14.3
 lxml
 cryptography>=42.0.0
 
-jobspy==0.31.0
+# Job boards — python-jobspy itself lives in requirements-jobspy.txt.
+#
+# The distribution is `python-jobspy`, NOT `jobspy`: two different projects on
+# PyPI, and the short name is the wrong one. modules/job_scraping targets the
+# 1.1.x API (`from jobspy import scrape_jobs` returning a pandas DataFrame),
+# which only python-jobspy publishes. Both install an importable `jobspy`
+# package, so picking the wrong one survives `pip install` cleanly and only
+# fails later — and because main.py imports the scrape router at startup, it
+# fails as "the app will not boot", not "scraping is broken".
+#
+# It is installed separately, with --no-deps, because its own metadata is
+# unsatisfiable on this interpreter. 1.1.82 is the latest release and it
+# hard-pins NUMPY==1.26.3, which ships no wheel for Python 3.13 (numpy gained
+# 3.13 support in 2.1) and would be compiled from source; it also caps pandas,
+# markdownify and regex below the versions already installed here.
+#
+# The venv has always run it outside those caps and the scraper works. The
+# pins below record that working set explicitly, so a clean build reproduces
+# the environment the code was exercised in instead of resolving to one
+# nobody has ever run. Keep them in sync by hand: on any python-jobspy
+# upgrade, re-read its Requires-Dist and revisit this block.
+numpy==2.4.4
+pandas==3.0.2
+markdownify==1.2.2
+regex==2026.4.4
+requests==2.33.1
+tls-client==1.0.1
 
 

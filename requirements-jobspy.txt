@@ -1,0 +1,10 @@
+# python-jobspy, installed WITHOUT its declared dependencies:
+#
+#   pip install -r requirements.txt
+#   pip install --no-deps -r requirements-jobspy.txt
+#
+# Both lines are required, in that order, and the Dockerfile runs them as two
+# separate steps. The "Job boards" block in requirements.txt explains why the
+# split exists and carries the dependency set that has to be maintained by
+# hand in its place — read it before changing this pin.
+python-jobspy==1.1.82
