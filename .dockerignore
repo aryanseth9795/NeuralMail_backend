@@ -1,0 +1,25 @@
+# The build context is sent to the daemon in full before anything runs, so
+# this file is about correctness as much as speed: .env holds real API keys
+# and must never be baked into a layer.
+.env
+.env.prod
+.env.*.local
+
+.git
+.gitignore
+
+venv/
+.venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local data. chroma_data/ is the embedded store the container does not use;
+# uploads/ is a named volume at runtime.
+chroma_data/
+uploads/
+data/
+
+.superpowers/
+*.md
