@@ -14,6 +14,8 @@ import pytest
 from shared import crypto
 
 
+# An API-key-shaped string, because that is what shared/crypto.py exists to
+# encrypt — but not a real one. This was a live Gemini key until 2026-08-21.
 PLAINTEXT = "gemini-test-key-not-a-real-credential"
 
 

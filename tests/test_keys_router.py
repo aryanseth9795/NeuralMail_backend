@@ -40,6 +40,12 @@ ME_KEYS_URL = "/api/auth/me/keys"
 
 USER_ID = "1"
 OTHER_USER_ID = "2"
+# Shaped like the real thing — same prefix, same length, because mask_key()
+# slices the first and last four characters — and deliberately not a real
+# credential. Both of these used to be live keys copied out of .env, on a
+# branch headed for a public repository. Nothing in this suite validates a key
+# against a provider (validate_gemini_key is monkeypatched), so a real one buys
+# nothing and risks everything.
 GEMINI_KEY = "gemini-test-key-not-a-real-credential"
 RESEND_KEY = "resend-test-key-not-a-real-credential"
 SHORT_KEY = "abc123"  # 6 chars — well under the 12-char masking threshold
