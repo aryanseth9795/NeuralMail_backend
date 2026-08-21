@@ -24,11 +24,11 @@ def test_the_default_is_the_local_development_pair():
 
 def test_a_comma_separated_value_is_split():
     settings = SharedSettings(
-        allowed_origins="https://jobberai.aryantechie.in,https://www.jobberai.aryantechie.in"
+        allowed_origins="https://app.jobberai.aryantechie.in,https://www.app.jobberai.aryantechie.in"
     )
     assert settings.allowed_origin_list() == [
-        "https://jobberai.aryantechie.in",
-        "https://www.jobberai.aryantechie.in",
+        "https://app.jobberai.aryantechie.in",
+        "https://www.app.jobberai.aryantechie.in",
     ]
 
 

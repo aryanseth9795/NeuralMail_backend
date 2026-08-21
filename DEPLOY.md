@@ -42,11 +42,11 @@ made from a laptop, not a measurement taken here.
 
 ### 2. Point DNS at the VM
 
-An `A` record for `jobberai.aryantechie.in`, resolving the same way stocklab's
+An `A` record for `app.jobberai.aryantechie.in`, resolving the same way stocklab's
 does. certbot cannot issue a certificate until it propagates:
 
 ```bash
-dig +short jobberai.aryantechie.in
+dig +short app.jobberai.aryantechie.in
 ```
 
 ### 3. Push both prod branches
@@ -152,19 +152,19 @@ assumed client-side embedding and that assumption is wrong.
 sudo cp nginx/jobberai.conf /etc/nginx/sites-available/jobberai
 sudo ln -s /etc/nginx/sites-available/jobberai /etc/nginx/sites-enabled/
 sudo nginx -t && sudo systemctl reload nginx
-sudo certbot --nginx -d jobberai.aryantechie.in
+sudo certbot --nginx -d app.jobberai.aryantechie.in
 ```
 
 certbot rewrites the file in place with the TLS lines and an http→https
 redirect. Then, before touching the UI:
 
 ```bash
-curl -fsS https://jobberai.aryantechie.in/api/health
+curl -fsS https://app.jobberai.aryantechie.in/api/health
 ```
 
 ### 9. Walk the app end to end
 
-In a browser, at `https://jobberai.aryantechie.in`:
+In a browser, at `https://app.jobberai.aryantechie.in`:
 
 1. Register.
 2. Save a Gemini key under Settings.
@@ -179,7 +179,7 @@ the send itself has not.
 ### 10. Reload the extension
 
 Load `frontend/jobber-extension` unpacked. Confirm the
-`https://jobberai.aryantechie.in/*` host permission is granted, sign in, and
+`https://app.jobberai.aryantechie.in/*` host permission is granted, sign in, and
 fill a real Google Form. Anyone who had set a custom backend URL in the
 settings panel keeps it — stored config wins over the new defaults.
 
