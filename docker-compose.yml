@@ -71,12 +71,17 @@ services:
       chroma:
         condition: service_started
     ports:
-      # Loopback only. nginx on the host is the only thing that reaches this.
+      # Loopback only, and only for local debugging and deploy.sh's health
+      # check. Public traffic does NOT come through here -- nginx reaches this
+      # container by name over edge, below.
       - "127.0.0.1:8101:8000"
     volumes:
       # shared/storage.py writes ./uploads relative to WORKDIR=/app.
       - uploads:/app/uploads
-    networks: [jobberai_net]
+    networks:
+      jobberai_net:
+      edge:
+        aliases: [jobberai-backend]
 
   # Never started by `up` — it sits behind the `test` profile. This is how the
   # Chroma-over-HTTP integration test runs against the real chroma service, in
@@ -114,8 +119,12 @@ services:
     depends_on:
       - backend
     ports:
+      # Same as the backend: loopback for debugging, not the public path.
       - "127.0.0.1:3100:3000"
-    networks: [jobberai_net]
+    networks:
+      jobberai_net:
+      edge:
+        aliases: [jobberai-frontend]
 
 volumes:
   mongo_data:
@@ -123,4 +132,17 @@ volumes:
   uploads:
 
 networks:
+  # Private. Mongo and Chroma live only here and are reachable by nothing else.
   jobberai_net:
+
+  # The shared edge network the reverse proxy is already on. It is NOT created
+  # by this file -- it belongs to whichever project owns :80/:443 (today the
+  # `stocklabs` compose project, hence the default name). Only backend and
+  # frontend join it, so nginx can resolve `jobberai-backend` /
+  # `jobberai-frontend` by name the same way it resolves its own services.
+  #
+  # This is why nothing here needs a public host port: the proxy talks to these
+  # containers directly over the docker network, not through the host.
+  edge:
+    external: true
+    name: ${EDGE_NETWORK:-stocklabs_edge}

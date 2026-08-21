@@ -4,15 +4,31 @@ Four containers on an Ubuntu VM, behind the nginx that already runs there.
 
 ```
 browser + extension
-        │ 443
-   nginx (host)              ── already serving stocklab at api.aryantechie.in
-   ├── /      → 127.0.0.1:3100   frontend   Next 16 standalone
-   └── /api/  → 127.0.0.1:8101   backend    FastAPI + uvicorn
-                                    │
-                        jobberai_net (no host ports)
-                        ├── mongo    mongo:7
-                        └── chroma   chromadb/chroma:1.5.6
+        │ :80 / :443
+  stocklabs-nginx-1  ← a CONTAINER, not host nginx. Owned by the stocklabs
+        │              compose project, which also runs stocklabs-certbot-1.
+        ├── server_name api.aryantechie.in           → stocklabs-api:4000
+        └── server_name app.jobberai.aryantechie.in
+              ├── /      → jobberai-frontend:3000
+              └── /api/  → jobberai-backend:8000
+                              │
+              ┌───────────────┴───────────────┐
+      stocklabs_edge                     jobberai_net
+   (shared; how nginx reaches us)   (private; no host ports)
+                                     ├── mongo    mongo:7
+                                     └── chroma   chromadb/chroma:1.5.6
 ```
+
+**nginx is containerised.** There is no nginx binary, no `/etc/nginx/sites-enabled`
+and no certbot on the host. Everything public goes through `stocklabs-nginx-1`,
+whose config is a single file bind-mounted from
+`/home/aryanseth9795/stocklabs/docker/nginx/nginx.conf`, with a host-mounted
+`snippets/` directory beside it.
+
+nginx reaches our containers **over the shared `stocklabs_edge` network**, by
+the aliases `jobberai-backend` and `jobberai-frontend` — not through a host
+port. The `127.0.0.1:8101` and `:3100` publishings exist only for local
+debugging and `deploy.sh`'s health check.
 
 Design decisions and what they displaced: `../Agent/plan/2026-08-21-dockerise-deploy-design.html`.
 
@@ -148,19 +164,65 @@ assumed client-side embedding and that assumption is wrong.
 
 ### 8. nginx and the certificate
 
+Three stages, in this order. The order is not stylistic: nginx refuses to start
+when `ssl_certificate` names a file that does not exist, so installing the real
+config before the certificate exists would take **api.aryantechie.in** down too.
+
+`SL=/home/aryanseth9795/stocklabs` for brevity below.
+
+**8a — bootstrap the :80 block and wire the include.**
+
 ```bash
-sudo cp nginx/jobberai.conf /etc/nginx/sites-available/jobberai
-sudo ln -s /etc/nginx/sites-available/jobberai /etc/nginx/sites-enabled/
-sudo nginx -t && sudo systemctl reload nginx
-sudo certbot --nginx -d app.jobberai.aryantechie.in
+SL=/home/aryanseth9795/stocklabs
+cp nginx/jobberai-bootstrap.conf "$SL/docker/nginx/snippets/jobberai.conf"
 ```
 
-certbot rewrites the file in place with the TLS lines and an http→https
-redirect. Then, before touching the UI:
+Add one line inside the `http { }` block of `$SL/docker/nginx/nginx.conf` —
+next to the existing `resolver` directives is a good spot:
+
+```nginx
+    include /etc/nginx/snippets/jobberai.conf;
+```
+
+Then validate and reload. `nginx -t` first, always — a reload of a broken
+config is refused, but a *restart* of one is fatal to stocklabs:
 
 ```bash
+docker exec stocklabs-nginx-1 nginx -t
+docker exec stocklabs-nginx-1 nginx -s reload
+curl -sS -o /dev/null -w '%{http_code}\n' http://app.jobberai.aryantechie.in/
+# 301 -> the block is live
+```
+
+**8b — issue the certificate** through the same webroot the existing renewal
+loop already uses, so it renews automatically from then on:
+
+```bash
+docker compose -f "$SL/docker-compose.prod.yml" run --rm --entrypoint certbot certbot \
+  certonly --webroot -w /var/www/certbot \
+  -d app.jobberai.aryantechie.in --non-interactive --agree-tos -m <your-email>
+ls "$SL/certbot/conf/live/app.jobberai.aryantechie.in/"
+```
+
+**8c — swap in the real config** and reload:
+
+```bash
+cp nginx/jobberai.conf "$SL/docker/nginx/snippets/jobberai.conf"
+docker exec stocklabs-nginx-1 nginx -t
+docker exec stocklabs-nginx-1 nginx -s reload
 curl -fsS https://app.jobberai.aryantechie.in/api/health
 ```
+
+Confirm stocklabs is still fine before moving on — this whole step edits its
+config, and that is the risk it carries:
+
+```bash
+curl -sS -o /dev/null -w 'stocklab: %{http_code}\n' https://api.aryantechie.in/
+```
+
+**To back all of this out:** delete `snippets/jobberai.conf`, remove the one
+`include` line, `nginx -t`, `nginx -s reload`. The stocklabs repo is a git
+checkout, so `git -C $SL diff` shows the single line added.
 
 ### 9. Walk the app end to end
 
@@ -251,3 +313,21 @@ getting it wrong means the app does not boot at all.
 
 **Mongo and Chroma have no host port on purpose.** Not even on loopback. This
 VM is shared with stocklab.
+
+**`stocklabs_edge` is external and this stack does not create it.** If the
+stocklabs project is ever torn down with `docker compose down` (which removes
+its networks), `./deploy.sh` here fails with "network stocklabs_edge not
+found". Bring stocklabs up first. If the proxy ever moves to a different
+project, set `EDGE_NETWORK` in `.env.prod` rather than editing the compose
+file.
+
+**Never use a literal in those `proxy_pass` lines.** `nginx/jobberai.conf`
+resolves upstreams through variables on purpose. With a literal hostname,
+nginx resolves it at startup and *refuses to start* if the container is
+missing — so a stopped JobberAI backend would take api.aryantechie.in offline
+on the next reload. The variable form defers the lookup to request time, where
+the worst case is a 502 confined to this host.
+
+**Reload, never restart, that nginx.** `nginx -t` then `nginx -s reload`
+validates first and keeps the old config on failure. A restart with a broken
+config leaves stocklabs down.
