@@ -1,0 +1,11 @@
+# Anything the Ubuntu VM executes must arrive with LF endings, regardless of
+# how the machine that committed it has core.autocrlf set. A deploy.sh checked
+# out with CRLF fails as
+#
+#   /usr/bin/env: 'bash\r': No such file or directory
+#
+# which is an obscure way to find out about line endings mid-deploy.
+*.sh               text eol=lf
+Dockerfile         text eol=lf
+docker-compose.yml text eol=lf
+.env.prod.example  text eol=lf
