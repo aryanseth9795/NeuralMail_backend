@@ -17,7 +17,19 @@ class SharedSettings(BaseSettings):
     mongodb_uri: str = "mongodb://localhost:27017"
     mongodb_db_name: str = "job_agent"
 
+    # ChromaDB. Two modes, chosen by whether `chroma_host` is set.
+    #
+    # Unset (the default) — the store is opened in-process from
+    # `chroma_persist_dir`, which is how local development and the whole test
+    # suite run: no container, no network, nothing to start first.
+    #
+    # Set — the store is a ChromaDB *server* reached over HTTP, which is how
+    # production runs. The client and server versions have to agree; see the
+    # `chromadb` pin in requirements.txt and the image tag in
+    # docker-compose.yml, which are chosen as a pair.
     chroma_persist_dir: str = "./chroma_data"
+    chroma_host: str = ""
+    chroma_port: int = 8000
 
     # Rate Limiting
     max_rpm: int = 15

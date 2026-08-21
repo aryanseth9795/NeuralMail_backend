@@ -19,8 +19,17 @@ google-genai==2.17.0
 # internally. Removing it now breaks the whole RAG path. Phase 1.4 drops it.
 google-generativeai==0.8.3
 
-# Vector DB
-chromadb>=0.6.0
+# Vector DB — pinned exactly, and NOT independently upgradable.
+#
+# In production Chroma is a separate container and shared/vectorstore.py talks
+# to it with HttpClient, so this is a *client* version that has to agree with
+# the server's. Its partner is the `chromadb/chroma` image tag in
+# docker-compose.yml. Bump both together or neither.
+#
+# 1.5.6 is what the venv runs and what the whole suite has actually been
+# exercised against. It floated at >=0.6.0 until deployment: a clean resolve
+# today lands on 1.5.9, which nobody has ever run this code on.
+chromadb==1.5.6
 
 # MongoDB
 motor==3.6.0

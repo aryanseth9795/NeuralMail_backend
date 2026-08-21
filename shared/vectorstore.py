@@ -22,21 +22,31 @@ globals. That was three problems, one of them destructive:
   necessarily you, already applied to this job", and suppressed the caller's
   application on the strength of it.
 
-This module remains otherwise frozen. Phase 1.4 replaces it wholesale with an
-async Motor/Atlas implementation; the naming here buys safety for the interim
-and is deliberately *not* a step toward that migration. In particular the
-full-refresh semantics of `ingest_profile` are preserved exactly as they were
-(see the comment there) — only the collection it refreshes changed.
+**Embedded or server (deployment, 2026-08-21).** `_get_client()` opens either
+an in-process `PersistentClient` over `chroma_persist_dir` or an `HttpClient`
+against a ChromaDB *server*, decided by whether `chroma_host` is set. That one
+branch is the whole difference; everything below is transport-independent and
+tests/test_vectorstore_http.py exists to prove that rather than assume it.
+Embedded remains the default, so local development and this repo's test suite
+need no container.
+
+This supersedes what an earlier version of this docstring promised. Phase 1.4
+was going to replace this module wholesale with an async Motor/Atlas Vector
+Search implementation; that task is **cancelled**, not deferred —
+Chroma-as-a-service is the destination, and no Atlas cluster will be created.
+The full-refresh semantics of `ingest_profile` are still preserved exactly as
+they were (see the comment there).
 
 Chunks written before Task 1.5d stay in the old, unowned `user_profile` /
-`applied_jobs` collections, orphaned and unreachable. That is expected: Task
-1.5f owns backfill and Phase 1.4 re-ingests regardless.
+`applied_jobs` collections, orphaned and unreachable. That is expected, and
+production starts from an empty store regardless.
 """
 
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 import chromadb
+from chromadb.api import ClientAPI
 from chromadb.utils.embedding_functions import GoogleGenerativeAiEmbeddingFunction
 
 from shared.config import get_shared_settings
@@ -48,10 +58,12 @@ PROFILE_COLLECTION_PREFIX = "user_profile"
 JOBS_COLLECTION_PREFIX = "applied_jobs"
 
 # Module-level client, opened on first use. The client is genuinely
-# process-wide — it is the connection to the on-disk store, not a view of one
-# user's data — so caching it here is fine and is all `_init()` ever usefully
-# did.
-_client: Optional[chromadb.PersistentClient] = None
+# process-wide — it is the connection to the store, not a view of one user's
+# data — so caching it here is fine and is all `_init()` ever usefully did.
+#
+# `ClientAPI` rather than a concrete class: `chromadb.PersistentClient` and
+# `chromadb.HttpClient` are factory *functions*, and this is what both return.
+_client: Optional[ClientAPI] = None
 
 # Resolved collection handles, keyed by *full collection name*. This replaces
 # the `_profile_collection` / `_jobs_collection` module globals, which were
@@ -73,13 +85,30 @@ def _get_embedding_function():
     )
 
 
-def _get_client() -> chromadb.PersistentClient:
-    """The ChromaDB client, opened once per process."""
+def _get_client() -> ClientAPI:
+    """The ChromaDB client, opened once per process.
+
+    Embedded or server, decided by `chroma_host`. This branch is the entire
+    difference between running Chroma as a file inside this process and
+    running it as its own container: per-user collection names, the deliberate
+    full refresh in `ingest_profile`, `query_profile` and `check_duplicate`
+    are all identical either way, and tests/test_vectorstore_http.py is what
+    proves that claim rather than assuming it.
+
+    Embedded stays the default so local development and the test suite need
+    nothing running.
+    """
     global _client
 
     if _client is None:
         settings = get_shared_settings()
-        _client = chromadb.PersistentClient(path=settings.chroma_persist_dir)
+        if settings.chroma_host:
+            _client = chromadb.HttpClient(
+                host=settings.chroma_host,
+                port=settings.chroma_port,
+            )
+        else:
+            _client = chromadb.PersistentClient(path=settings.chroma_persist_dir)
     return _client
 
 

@@ -111,7 +111,15 @@ class StubEmbeddingFunction(EmbeddingFunction[Documents]):
 
 
 class _Settings:
-    """Only the field `shared/vectorstore.py` reads from settings."""
+    """Only the fields `shared/vectorstore.py` reads from settings.
+
+    `chroma_host` is empty on purpose and is load-bearing: it is what keeps
+    this suite on the embedded `PersistentClient` and off the network.
+    tests/test_vectorstore_http.py is the file that sets it.
+    """
+
+    chroma_host = ""
+    chroma_port = 8000
 
     def __init__(self, chroma_persist_dir: str):
         self.chroma_persist_dir = chroma_persist_dir
