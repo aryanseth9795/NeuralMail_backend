@@ -60,7 +60,7 @@ services:
       MONGODB_URI: mongodb://mongo:27017
       CHROMA_HOST: chroma
       CHROMA_PORT: "8000"
-      ALLOWED_ORIGINS: ${PUBLIC_BASE_URL}
+      ALLOWED_ORIGINS: ${PUBLIC_BASE_URL:?missing. Run through ./deploy.sh, or pass --env-file .env.prod}
     depends_on:
       mongo:
         condition: service_healthy
@@ -114,7 +114,7 @@ services:
       args:
         # Build-time, not runtime: Next inlines NEXT_PUBLIC_* into the client
         # bundle. Changing PUBLIC_BASE_URL requires a rebuild, not a restart.
-        NEXT_PUBLIC_API_URL: ${PUBLIC_BASE_URL}
+        NEXT_PUBLIC_API_URL: ${PUBLIC_BASE_URL:?missing. Run through ./deploy.sh, or pass --env-file .env.prod}
     restart: unless-stopped
     depends_on:
       - backend

@@ -26,6 +26,17 @@ if ! grep -qE '^PUBLIC_BASE_URL=\S' "$ENV_FILE"; then
   exit 1
 fi
 
+# Compose substitutes ${...} from `.env`, not from .env.prod -- `--env-file`
+# only applies to the command that passes it, and deploy.sh is the only thing
+# that does. So a hand-run `docker compose logs` or `docker compose --profile
+# test run backend-test` sees no PUBLIC_BASE_URL at all. Before the compose
+# file made that variable required, it substituted an empty string silently.
+# One symlink makes every bare compose command behave like this script.
+if [[ ! -e "$BACKEND_DIR/.env" ]]; then
+  ln -s .env.prod "$BACKEND_DIR/.env"
+  echo "==> Linked .env -> .env.prod (so bare 'docker compose' commands resolve)"
+fi
+
 echo "==> Pulling prod"
 for repo in "$BACKEND_DIR" "$FRONTEND_DIR"; do
   git -C "$repo" fetch origin prod
