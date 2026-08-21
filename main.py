@@ -20,6 +20,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import Response
 
+from shared.config import get_shared_settings
 from shared.mongodb import close_db, ensure_indexes as ensure_application_indexes
 
 # --- Auth module ---
@@ -60,10 +61,11 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-ALLOWED_ORIGINS = [
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-]
+# Browser origins FlexibleCORSMiddleware accepts, from ALLOWED_ORIGINS in the
+# environment. Deployment needs this configurable; the chrome-extension://
+# rule below deliberately is not, because extension ids are unstable and the
+# scheme itself is the check that matters.
+ALLOWED_ORIGINS = get_shared_settings().allowed_origin_list()
 
 class FlexibleCORSMiddleware(BaseHTTPMiddleware):
     """CORS middleware that allows localhost + any chrome-extension:// origin."""

@@ -31,6 +31,19 @@ class SharedSettings(BaseSettings):
     chroma_host: str = ""
     chroma_port: int = 8000
 
+    # Browser origins allowed to call this API, comma-separated.
+    #
+    # A `str` rather than a `list[str]`: pydantic-settings parses a list field
+    # from the environment as JSON, so the obvious `ALLOWED_ORIGINS=https://a`
+    # would raise at startup and the value that actually worked would be
+    # `["https://a"]`. Splitting a string ourselves keeps the .env readable.
+    #
+    # In production the frontend is served from the same host as the API, so
+    # this list is largely redundant there — the `chrome-extension://` rule in
+    # main.py is what actually matters, and it is deliberately not
+    # configurable.
+    allowed_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
+
     # Rate Limiting
     max_rpm: int = 15
 
@@ -50,6 +63,10 @@ class SharedSettings(BaseSettings):
     encryption_key: str = ""
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
+
+    def allowed_origin_list(self) -> list[str]:
+        """`allowed_origins` split, trimmed, and emptied of blanks."""
+        return [origin.strip() for origin in self.allowed_origins.split(",") if origin.strip()]
 
 
 @lru_cache()
