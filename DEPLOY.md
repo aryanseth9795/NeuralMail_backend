@@ -184,14 +184,41 @@ next to the existing `resolver` directives is a good spot:
     include /etc/nginx/snippets/jobberai.conf;
 ```
 
-Then validate and reload. `nginx -t` first, always — a reload of a broken
-config is refused, but a *restart* of one is fatal to stocklabs:
+Then validate, and **restart — not reload**:
 
 ```bash
-docker exec stocklabs-nginx-1 nginx -t
-docker exec stocklabs-nginx-1 nginx -s reload
+docker exec stocklabs-nginx-1 nginx -t     # must pass before the next line
+docker restart stocklabs-nginx-1
+docker exec stocklabs-nginx-1 nginx -T 2>/dev/null | grep -c app.jobberai
+# non-zero -> our config is actually loaded
+```
+
+> **`nginx -s reload` is not enough after editing `nginx.conf`, and this will
+> waste an hour if you let it.**
+>
+> That file is a single-*file* bind mount, so the container is pinned to its
+> **inode**, not its path. `sed -i` does not edit in place — it writes a temp
+> file and renames it — and `git checkout` and most editors do the same. The
+> instant one of those runs, the container's view freezes on the old content.
+> Every `nginx -s reload` after that re-reads the *stale* file, reports
+> success, and changes nothing.
+>
+> It fails deceptively: `nginx -t` passes (it is testing the old config, which
+> is valid), the reload reports success, and `http://<newhost>/` even answers
+> `301` — not from your block, but from the *existing* block acting as
+> nginx's default server for an unmatched Host. Everything looks like it
+> worked until TLS serves the wrong certificate.
+>
+> `docker restart` re-resolves the bind mount from its path. Editing files
+> inside the mounted `snippets/` **directory** is not affected — only the
+> single-file mount is.
+>
+> The check that actually proves it: `nginx -T` dumps the *loaded* config.
+> Compare it against the file on disk; if they disagree, the mount is stale.
+
+```bash
 curl -sS -o /dev/null -w '%{http_code}\n' http://app.jobberai.aryantechie.in/
-# 301 -> the block is live
+# 301 -> live (but see the warning above: 301 alone does not prove much)
 ```
 
 **8b — issue the certificate** through the same webroot the existing renewal
@@ -204,13 +231,25 @@ docker compose -f "$SL/docker-compose.prod.yml" run --rm --entrypoint certbot ce
 ls "$SL/certbot/conf/live/app.jobberai.aryantechie.in/"
 ```
 
-**8c — swap in the real config** and reload:
+**8c — swap in the real config.** A plain reload *is* correct here: this
+touches only `snippets/jobberai.conf`, which lives in a mounted **directory**,
+not the single-file `nginx.conf` mount that caused the trouble in 8a.
 
 ```bash
 cp nginx/jobberai.conf "$SL/docker/nginx/snippets/jobberai.conf"
 docker exec stocklabs-nginx-1 nginx -t
 docker exec stocklabs-nginx-1 nginx -s reload
+docker exec stocklabs-nginx-1 nginx -T 2>/dev/null | grep -c app.jobberai   # sanity
 curl -fsS https://app.jobberai.aryantechie.in/api/health
+```
+
+Check the certificate is actually ours, not the default server's — this is
+where a stale config shows up, and a browser will believe the redirect long
+before you notice the CN is wrong:
+
+```bash
+echo | openssl s_client -connect 127.0.0.1:443   -servername app.jobberai.aryantechie.in 2>/dev/null | openssl x509 -noout -subject
+# subject=CN = app.jobberai.aryantechie.in
 ```
 
 Confirm stocklabs is still fine before moving on — this whole step edits its
@@ -220,9 +259,12 @@ config, and that is the risk it carries:
 curl -sS -o /dev/null -w 'stocklab: %{http_code}\n' https://api.aryantechie.in/
 ```
 
-**To back all of this out:** delete `snippets/jobberai.conf`, remove the one
-`include` line, `nginx -t`, `nginx -s reload`. The stocklabs repo is a git
-checkout, so `git -C $SL diff` shows the single line added.
+**To back all of this out:** `rm "$SL/docker/nginx/snippets/jobberai.conf"`,
+`git -C "$SL" checkout docker/nginx/nginx.conf`, then `docker restart
+stocklabs-nginx-1` — restart, not reload, because reverting `nginx.conf` with
+git replaces its inode and the single-file mount goes stale exactly as it did
+on the way in. The stocklabs repo is a git checkout, so `git -C "$SL" diff`
+always shows precisely what was added.
 
 ### 9. Walk the app end to end
 
@@ -328,6 +370,15 @@ missing — so a stopped JobberAI backend would take api.aryantechie.in offline
 on the next reload. The variable form defers the lookup to request time, where
 the worst case is a 502 confined to this host.
 
-**Reload, never restart, that nginx.** `nginx -t` then `nginx -s reload`
-validates first and keeps the old config on failure. A restart with a broken
-config leaves stocklabs down.
+**Which of reload and restart you need depends on which file you touched.**
+`snippets/*.conf` is a mounted directory — `nginx -t` then `nginx -s reload`,
+which validates first and keeps the old config on failure. `nginx.conf` is a
+single-*file* mount pinned to an inode, and every common editing tool replaces
+that inode, so it needs `docker restart`. Always run `nginx -t` first either
+way: a restart on a broken config leaves stocklabs down, where a reload would
+simply have been refused.
+
+**`nginx -T` is the only honest check.** It dumps the config nginx has
+actually *loaded*, as opposed to what is on disk. Grep it after any change to
+the proxy; a `301` from the new hostname proves nothing, because the existing
+default server answers unmatched Hosts exactly the same way.
