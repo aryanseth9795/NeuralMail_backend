@@ -127,10 +127,7 @@ embedded file in this deployment and became a server, and the one thing that
 change could break is the RAG path — silently, at the first résumé upload.
 
 ```bash
-docker compose build --target test backend
-docker compose run --rm \
-  -e CHROMA_TEST_HOST=chroma -e CHROMA_TEST_PORT=8000 \
-  backend pytest tests/test_vectorstore_http.py -v
+docker compose --profile test run --rm backend-test
 ```
 
 Expected: 5 passed. Same image, same network, same server as production —

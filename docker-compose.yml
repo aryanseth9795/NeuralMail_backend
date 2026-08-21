@@ -78,6 +78,31 @@ services:
       - uploads:/app/uploads
     networks: [jobberai_net]
 
+  # Never started by `up` — it sits behind the `test` profile. This is how the
+  # Chroma-over-HTTP integration test runs against the real chroma service, in
+  # the real image, on the real network:
+  #
+  #   docker compose --profile test run --rm backend-test
+  #
+  # `docker compose build --target test` is not an option: compose build has
+  # no --target flag, the stage has to be selected in the file.
+  #
+  # No env_file. tests/conftest.py supplies its own JWT_SECRET and
+  # ENCRYPTION_KEY, and a test run has no business holding production secrets.
+  backend-test:
+    profiles: [test]
+    build:
+      context: .
+      target: test
+    environment:
+      CHROMA_TEST_HOST: chroma
+      CHROMA_TEST_PORT: "8000"
+    depends_on:
+      chroma:
+        condition: service_started
+    command: ["pytest", "tests/test_vectorstore_http.py", "-v"]
+    networks: [jobberai_net]
+
   frontend:
     build:
       context: ../frontend
