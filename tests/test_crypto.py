@@ -14,8 +14,9 @@ import pytest
 from shared import crypto
 
 
-# An API-key-shaped string, because that is what shared/crypto.py exists to
-# encrypt — but not a real one. This was a live Gemini key until 2026-08-21.
+# Stands in for the API key shared/crypto.py exists to encrypt. Deliberately
+# not in Google's key format — this was a live Gemini key until 2026-08-21,
+# and a placeholder that merely *looks* like one still trips secret scanners.
 PLAINTEXT = "gemini-test-key-not-a-real-credential"
 
 

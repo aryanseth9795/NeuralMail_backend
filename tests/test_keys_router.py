@@ -40,12 +40,16 @@ ME_KEYS_URL = "/api/auth/me/keys"
 
 USER_ID = "1"
 OTHER_USER_ID = "2"
-# Shaped like the real thing — same prefix, same length, because mask_key()
-# slices the first and last four characters — and deliberately not a real
-# credential. Both of these used to be live keys copied out of .env, on a
-# branch headed for a public repository. Nothing in this suite validates a key
-# against a provider (validate_gemini_key is monkeypatched), so a real one buys
-# nothing and risks everything.
+# Deliberately NOT shaped like a provider key. Both of these were once live
+# credentials copied out of .env, on a branch headed for a public repository.
+#
+# The shape matters as much as the value: GitHub's push protection matches
+# Resend's `re_` + 8 + `_` + 24 format and Google's `AIza…` format, and it
+# cannot tell a placeholder in that shape from a real key — two obviously-fake
+# `re_AAAA…` constants in tests/test_email_isolation.py blocked a push on
+# exactly that. Nothing here validates a key against a provider
+# (validate_gemini_key is monkeypatched) and mask_key() only needs 12+
+# characters, so realistic shape buys nothing.
 GEMINI_KEY = "gemini-test-key-not-a-real-credential"
 RESEND_KEY = "resend-test-key-not-a-real-credential"
 SHORT_KEY = "abc123"  # 6 chars — well under the 12-char masking threshold
