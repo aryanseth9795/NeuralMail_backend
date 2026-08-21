@@ -55,17 +55,25 @@ From the development machine. This is the first time either repo's `prod`
 branch leaves it.
 
 ```bash
-cd backend  && git push -u origin prod
+cd backend     && git push -u origin prod
 cd ../frontend && git push -u origin prod
 ```
+
+Check `git remote -v` in **both** repos first. The frontend's `origin` was
+pointing at `jobberai_backend` until 2026-08-21; pushing with that in place
+would have put the frontend's history into the backend's repository.
+
+Both repositories are **public**. Nothing secret is tracked — `.env` and
+`.env.prod` are gitignored and have never been committed on any branch — but
+the push does publish the domain, the port layout and the deployment runbook.
 
 ### 4. Clone as siblings
 
 ```bash
 sudo mkdir -p /opt/jobberai && sudo chown "$USER" /opt/jobberai
 cd /opt/jobberai
-git clone -b prod <backend-repo-url>  backend
-git clone -b prod <frontend-repo-url> frontend
+git clone -b prod https://github.com/aryanseth9795/jobberai_backend  backend
+git clone -b prod https://github.com/aryanseth9795/jobberai_frontend frontend
 ```
 
 ### 5. Write .env.prod
