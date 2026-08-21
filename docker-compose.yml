@@ -1,0 +1,101 @@
+# JobberAI production stack.
+#
+# Lives in the backend repo because that is what owns the data services, and
+# builds the frontend through `context: ../frontend`. The two repos therefore
+# have to be cloned as siblings:
+#
+#   /opt/jobberai/backend    <- this file
+#   /opt/jobberai/frontend
+#
+# Run it through ./deploy.sh, which passes --env-file .env.prod. Compose needs
+# that file for the ${...} substitution below, which is a separate mechanism
+# from the `env_file:` that injects variables into the backend container.
+
+name: jobberai
+
+services:
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+    # No ports. Reachable only as `mongo` from inside jobberai_net. The VM is
+    # shared with another project, and an exposed unauthenticated Mongo would
+    # be reachable by it.
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+    networks: [jobberai_net]
+
+  chroma:
+    # Must match the `chromadb` pin in requirements.txt — client and server
+    # versions have to agree. Change them as a pair.
+    image: chromadb/chroma:1.5.6
+    restart: unless-stopped
+    environment:
+      IS_PERSISTENT: "TRUE"
+      ANONYMIZED_TELEMETRY: "FALSE"
+    volumes:
+      - chroma_data:/data
+    networks: [jobberai_net]
+
+  backend:
+    build:
+      context: .
+      # Explicit, because Dockerfile's last stage is `test` and would
+      # otherwise be the default target. That stage adds pytest on top of this
+      # one; production does not want it.
+      target: runtime
+    restart: unless-stopped
+    env_file:
+      - .env.prod
+    environment:
+      # These four override anything .env.prod says, because they describe the
+      # stack's own topology rather than a deployment choice. A .env.prod
+      # copied from a developer machine would otherwise point Mongo at
+      # localhost inside the container, where nothing is listening.
+      MONGODB_URI: mongodb://mongo:27017
+      CHROMA_HOST: chroma
+      CHROMA_PORT: "8000"
+      ALLOWED_ORIGINS: ${PUBLIC_BASE_URL}
+    depends_on:
+      mongo:
+        condition: service_healthy
+      # service_started, not service_healthy: shared/vectorstore.py opens its
+      # ChromaDB client lazily, on the first vector operation, never at import
+      # or at startup. The backend coming up before Chroma is ready is
+      # harmless, so this needs no healthcheck to be correct.
+      chroma:
+        condition: service_started
+    ports:
+      # Loopback only. nginx on the host is the only thing that reaches this.
+      - "127.0.0.1:8101:8000"
+    volumes:
+      # shared/storage.py writes ./uploads relative to WORKDIR=/app.
+      - uploads:/app/uploads
+    networks: [jobberai_net]
+
+  frontend:
+    build:
+      context: ../frontend
+      args:
+        # Build-time, not runtime: Next inlines NEXT_PUBLIC_* into the client
+        # bundle. Changing PUBLIC_BASE_URL requires a rebuild, not a restart.
+        NEXT_PUBLIC_API_URL: ${PUBLIC_BASE_URL}
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "127.0.0.1:3100:3000"
+    networks: [jobberai_net]
+
+volumes:
+  mongo_data:
+  chroma_data:
+  uploads:
+
+networks:
+  jobberai_net:
